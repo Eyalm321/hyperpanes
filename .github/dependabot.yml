@@ -1,11 +1,15 @@
-# Dependabot: keeps the GitHub Actions pins current.
+# Dependabot: keeps the GitHub Actions pins and the Rust crates current.
 #
 # Every third-party `uses:` in .github/workflows and .github/actions/* is pinned to a full
 # 40-hex commit sha with the version it was taken from as a comment
 # (`owner/action@<sha> # vX.Y.Z`), so a tag that is moved later cannot change what a
-# workflow runs. Dependabot bumps the sha and the comment
-# together: one grouped PR a week, a release only once it is 3 days old. Each bump PR is
-# reviewed and merged like any other change (.github/ is CODEOWNER-protected).
+# workflow runs. Dependabot bumps the sha and the comment together.
+#
+# Each ecosystem gets one grouped PR a week for its minor and patch updates. A release is
+# proposed only once it is two weeks old (cooldown 14 days): a newer one is unproven. A
+# major update is never grouped: it comes as its own PR, so its release notes get their
+# own review. Each bump PR is reviewed and merged like any
+# other change (.github/ and every Cargo.toml / Cargo.lock are CODEOWNER-protected).
 #
 # dtolnay/rust-toolchain has no release tags: it is pinned to a master commit with
 # `toolchain: stable` passed explicitly. Dependabot follows an untagged sha along its branch;
@@ -13,6 +17,9 @@
 #
 # .github/actions/setup-flutter fetches subosito/flutter-action at a sha held in a run
 # step's env (FA_SHA), not in a `uses:`, so Dependabot cannot bump it: move it by hand.
+#
+# cargo: rs/ (the core workspace), rs/crates/app and rs/crates/terminal-widget each keep
+# their own Cargo.lock. The spikes under rs/spikes ship nothing and are left out.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -20,9 +27,23 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 3
+      default-days: 14
     groups:
       github-actions:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
     commit-message:
       prefix: ci
+
+  - package-ecosystem: cargo
+    directories: ["/rs", "/rs/crates/app", "/rs/crates/terminal-widget"]
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+    groups:
+      rust-crates:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    commit-message:
+      prefix: build(deps)
