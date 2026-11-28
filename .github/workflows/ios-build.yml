@@ -71,7 +71,7 @@ jobs:
       run:
         working-directory: mobile/hyperpanes_mobile
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           persist-credentials: false
 
@@ -94,7 +94,7 @@ jobs:
 
       # A self-hosted runner keeps the SDK in its tool cache between jobs, so the
       # actions/cache round trip only helps hosted runners.
-      - uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
         with:
           channel: stable
           cache: ${{ runner.environment == 'github-hosted' }}

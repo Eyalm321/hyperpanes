@@ -67,7 +67,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       # Slint/femtovg + the widget's font/window stack need the system dev packages on Linux.
       - name: Install Linux build deps
@@ -79,11 +79,12 @@ jobs:
             libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libwayland-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev pkg-config cmake clang
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ matrix.ws }}
           # A self-hosted runner keeps its own ~/.cargo/bin; caching it lets the post-job cleanup delete rustup there.
@@ -106,7 +107,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install Linux build deps
         timeout-minutes: 10
@@ -116,11 +117,12 @@ jobs:
             libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libwayland-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev pkg-config cmake clang
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: stable
           components: clippy, rustfmt
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ${{ matrix.ws }}
           # A self-hosted runner keeps its own ~/.cargo/bin; caching it lets the post-job cleanup delete rustup there.
@@ -145,8 +147,8 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       personas: ${{ steps.filter.outputs.personas }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dorny/paths-filter@v3
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         id: filter
         with:
           filters: |
@@ -171,7 +173,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
       - name: Install Linux build deps
         timeout-minutes: 10
@@ -181,9 +183,11 @@ jobs:
             libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libwayland-dev \
             libxcb-shape0-dev libxcb-xfixes0-dev libssl-dev pkg-config cmake clang
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rs/crates/app
           # A self-hosted runner keeps its own ~/.cargo/bin; caching it lets the post-job cleanup delete rustup there.
@@ -211,7 +215,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Bundled personas match the skills repo
         run: bash scripts/check-persona-sync.sh
 
@@ -226,7 +230,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           fetch-depth: 0
       - name: Guard self-test
