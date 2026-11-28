@@ -96,7 +96,7 @@ jobs:
       # The BASE commit, never the PR's: the judge script and every file on disk come from the
       # base branch. fetch-depth 0 also fetches every branch, so the head commit is present as
       # git objects for the diff below, without being checked out.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           fetch-depth: 0
@@ -198,7 +198,7 @@ jobs:
       # fork guard before any context is collected.
       - name: Upload verdict artifact
         if: ${{ always() && steps.ctx.outcome != 'skipped' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: llm-review-verdict
           path: verdict.json
