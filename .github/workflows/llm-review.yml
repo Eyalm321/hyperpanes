@@ -23,10 +23,27 @@ name: llm-review
 # SELF-HOSTED runner that has Claude Code installed AND logged in; a cloud github-hosted
 # runner has no Claude Code session, so the gate fails closed (blocks the merge).
 #
-# Self-defense: runs on `pull_request` / `merge_group` (base-repo context) and reads the diff
-# as DATA only — it never checks out or executes PR head code, so a malicious PR cannot
-# rewrite the rubric or reach the runner's Claude Code session. Keep scripts/llm-review.sh
-# CODEOWNER-protected (it lives under a path owned in .github/CODEOWNERS — see that file).
+# Self-defense: what the job actually does. It runs on `pull_request` / `merge_group`
+# (base-repo context), on the self-hosted runner, and:
+#   * checks out the BASE commit (the PR's base sha, or the merge queue's base sha), never
+#     the PR's head or merge commit. scripts/llm-review.sh, its rubric and every file on disk
+#     come from the base branch, so a PR cannot change the script that judges it: an edit to
+#     the script takes effect only once it has merged. Keep scripts/llm-review.sh
+#     CODEOWNER-protected as well (see .github/CODEOWNERS).
+#   * reads the PR as DATA only. Its commits are fetched as git objects (fetch-depth 0) for
+#     `git diff`, never checked out or run. Its title, body and branch name reach the shell
+#     only through `env:` and are quoted there, and jq writes them to meta.json: no `${{ }}`
+#     expression carrying PR-controlled text appears inside a `run:` script.
+#   * keeps fork PRs off the self-hosted runner, the same rule as mac-route.yml: only a
+#     `pull_request` whose head repo is this repo reaches it. A fork PR runs on a GitHub-hosted
+#     runner instead, where the first step fails the check before anything is checked out:
+#     fork PRs need a maintainer-run review. This is one job, not a skipped one plus a twin,
+#     because GitHub reports a job skipped by `if:` as a success to a required check, and two
+#     jobs named `llm-review` would leave the required check two check runs to choose from.
+#   * keeps the checkout token out of .git/config (persist-credentials: false).
+# The judge still reads PR-written text (diff, title, body) as its input, so its verdict is
+# advice for the gate, not a trust boundary: CODEOWNERS review on risky paths stays the hard
+# stop.
 
 on:
   pull_request:
@@ -50,35 +67,65 @@ jobs:
     # SELF-HOSTED: when it does run, the judge is Claude Code (`claude -p`, subscription-billed),
     # so it needs a runner with Claude Code installed AND logged in (label it `claude`). A cloud
     # github-hosted runner has no Claude Code session → the gate fails closed.
+    # Fork guard (same rule as mac-route.yml): a pull_request whose head repo is not this repo
+    # never reaches the self-hosted runner. It gets ubuntu-latest, and the first step fails it
+    # (fail-closed), so a required `llm-review` check cannot go green on a fork PR.
     if: ${{ vars.AUTOMERGE_ENABLED == 'true' }}
-    runs-on: [self-hosted, claude]
+    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && 'ubuntu-latest' || fromJSON('["self-hosted","claude"]') }}
     defaults:
       run:
         shell: bash
     steps:
+      - name: Fork guard (fail-closed)
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        run: |
+          echo "::error::fork PRs need a maintainer-run review; llm-review does not judge them"
+          exit 1
+
+      # The BASE commit, never the PR's: the judge script and every file on disk come from the
+      # base branch. fetch-depth 0 also fetches every branch, so the head commit is present as
+      # git objects for the diff below, without being checked out.
       - uses: actions/checkout@v5
         with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           fetch-depth: 0
+          persist-credentials: false
 
       # Collect the review context as plain data files. In a merge_group run there is no PR
       # payload; we diff the merge-queue ref against the default branch instead.
+      # Every event value comes in through env and is quoted: PR text is never shell code.
       - name: Collect context (diff + metadata)
         id: ctx
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          MQ_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MQ_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          MQ_HEAD_REF: ${{ github.event.merge_group.head_ref }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "merge_group" ]; then
-            BASE="${{ github.event.merge_group.base_sha }}"
-            HEAD="${{ github.event.merge_group.head_sha }}"
-            TITLE="merge-queue batch ${{ github.event.merge_group.head_ref }}"
+          if [ "$EVENT_NAME" = "merge_group" ]; then
+            BASE="$MQ_BASE_SHA"
+            HEAD="$MQ_HEAD_SHA"
+            TITLE="merge-queue batch $MQ_HEAD_REF"
             BODY="Automated merge-queue verification of the rebased branch."
           else
-            BASE="${{ github.event.pull_request.base.sha }}"
-            HEAD="${{ github.event.pull_request.head.sha }}"
-            TITLE="${{ github.event.pull_request.title }}"
-            BODY="${{ github.event.pull_request.body }}"
+            BASE="$PR_BASE_SHA"
+            HEAD="$PR_HEAD_SHA"
+            TITLE="$PR_TITLE"
+            BODY="$PR_BODY"
           fi
 
-          git diff "$BASE"...."$HEAD" > diff.patch 2>/dev/null || git diff "$BASE" "$HEAD" > diff.patch
+          # The head commit must be here as git objects (a force-push can drop it); fail closed.
+          if ! git cat-file -e "${HEAD}^{commit}" 2>/dev/null; then
+            echo "::error::head commit ${HEAD} was not fetched; failing closed"
+            exit 1
+          fi
+
+          git diff "$BASE...$HEAD" > diff.patch 2>/dev/null || git diff "$BASE" "$HEAD" > diff.patch
           # Cap the diff so a giant PR can't blow the context / cost budget.
           head -c 120000 diff.patch > diff.capped
           mv diff.capped diff.patch
@@ -87,9 +134,9 @@ jobs:
           jq -n --arg t "$TITLE" --arg b "$BODY" '{title:$t, body:$b}' > meta.json
           echo "wrote $(wc -l < diff.patch) lines of diff and meta.json"
 
-      # The real model call lives in scripts/llm-review.sh. The workflow plumbing here is
-      # real: it passes the model + diff/meta paths + output path and depends on the script's
-      # exit code as the pass/fail contract.
+      # The real model call lives in scripts/llm-review.sh, run from the base checkout above.
+      # The workflow plumbing here is real: it passes the model + diff/meta paths + output path
+      # and depends on the script's exit code as the pass/fail contract.
       - name: Run LLM judge
         id: judge
         env:
@@ -132,9 +179,10 @@ jobs:
           exit 1
 
       # Determinism / auditability: keep the verdict as a workflow artifact so every
-      # unattended merge has a reviewable verdict trail.
+      # unattended merge has a reviewable verdict trail. Not on a fork PR, which stops at the
+      # fork guard before any context is collected.
       - name: Upload verdict artifact
-        if: always()
+        if: ${{ always() && steps.ctx.outcome != 'skipped' }}
         uses: actions/upload-artifact@v4
         with:
           name: llm-review-verdict
