@@ -1,0 +1,95 @@
+name: Set up Flutter
+description: >-
+  Installs Flutter with subosito/flutter-action's own setup.sh, fetched at a pinned commit,
+  and caches the SDK and the pub cache with actions/cache pinned to a commit sha.
+
+# Why not `uses: subosito/flutter-action@<sha>`: that action's own composite steps name
+# actions/cache by tag, and a repo that requires full-length sha pins refuses a tag ref at
+# "Set up job", nested refs included, even when those steps would be skipped.
+#
+# This action runs the steps of flutter-action v2.23.0's action.yaml, in the same order and
+# with the same arguments, except that its two actions/cache steps are pinned by sha:
+#   1. fetch flutter-action at FLUTTER_ACTION_SHA into the runner temp dir (outside the
+#      workspace; a public repo, so no credentials) and check that HEAD is that commit;
+#   2. `setup.sh -p` resolves the version, the cache keys and the paths (step outputs);
+#   3. cache the SDK and the pub cache when `cache` is "true";
+#   4. `setup.sh` installs the SDK and puts flutter on PATH.
+# Left out: flutter-action's Windows `choco install yq` step, which only runs with a
+# flutter-version-file input (not offered here).
+#
+# Dependabot bumps the actions/cache pin below (dependabot.yml scans .github/actions/*). It
+# cannot see FLUTTER_ACTION_SHA: bump that, and its version comment, by hand when
+# flutter-action releases.
+#
+# Every value reaches the scripts through env. The names carry an FA_ prefix because setup.sh
+# reads variables such as CHANNEL from the environment.
+
+inputs:
+  channel:
+    description: Flutter release channel (stable, beta or master)
+    required: false
+    default: stable
+  cache:
+    description: Cache the Flutter SDK and the pub cache ("true" or "false")
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch flutter-action's setup script (pinned commit)
+      id: src
+      shell: bash
+      env:
+        FA_SHA: "1a449444c387b1966244ae4d4f8c696479add0b2" # subosito/flutter-action v2.23.0
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/flutter-action-$FA_SHA"
+        rm -rf "$dir"
+        git -c init.defaultBranch=main init -q "$dir"
+        git -C "$dir" fetch -q --depth 1 --no-tags https://github.com/subosito/flutter-action.git "$FA_SHA"
+        git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
+        if [ "$(git -C "$dir" rev-parse HEAD)" != "$FA_SHA" ]; then
+          echo "::error::the flutter-action checkout is not at the pinned commit"
+          exit 1
+        fi
+        chmod +x "$dir/setup.sh"
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+    - name: Resolve the Flutter version and cache keys
+      id: flutter
+      shell: bash
+      env:
+        FA_SETUP: ${{ steps.src.outputs.dir }}/setup.sh
+        FA_ARCH: ${{ runner.arch }}
+        FA_CHANNEL: ${{ inputs.channel }}
+      run: |
+        "$FA_SETUP" -p -n '' -f '' -a "$FA_ARCH" -k '' -c '' -l '' -d default \
+          -g https://github.com/flutter/flutter.git ${FA_CHANNEL:+"$FA_CHANNEL"}
+
+    - name: Cache Flutter
+      if: ${{ inputs.cache == 'true' }}
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: ${{ steps.flutter.outputs.CACHE-PATH }}
+        key: ${{ steps.flutter.outputs.CACHE-KEY }}
+
+    - name: Cache pub dependencies
+      if: ${{ inputs.cache == 'true' }}
+      uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+      with:
+        path: ${{ steps.flutter.outputs.PUB-CACHE-PATH }}
+        key: ${{ steps.flutter.outputs.PUB-CACHE-KEY }}-${{ hashFiles('**/pubspec.lock') }}
+
+    - name: Install Flutter
+      shell: bash
+      env:
+        FA_SETUP: ${{ steps.src.outputs.dir }}/setup.sh
+        FA_VERSION: ${{ steps.flutter.outputs.VERSION }}
+        FA_ARCHITECTURE: ${{ steps.flutter.outputs.ARCHITECTURE }}
+        FA_CACHE_PATH: ${{ steps.flutter.outputs.CACHE-PATH }}
+        FA_PUB_CACHE_PATH: ${{ steps.flutter.outputs.PUB-CACHE-PATH }}
+        FA_CHANNEL: ${{ steps.flutter.outputs.CHANNEL }}
+      run: |
+        "$FA_SETUP" -n "$FA_VERSION" -a "$FA_ARCHITECTURE" -c "$FA_CACHE_PATH" \
+          -d "$FA_PUB_CACHE_PATH" ${FA_CHANNEL:+"$FA_CHANNEL"}

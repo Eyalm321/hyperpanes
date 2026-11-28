@@ -244,7 +244,7 @@ jobs:
         working-directory: mobile/hyperpanes_mobile
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: ./.github/actions/setup-flutter
         with:
           channel: stable
           cache: true
@@ -270,7 +270,7 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: ./.github/actions/setup-flutter
         with:
           channel: stable
           cache: true
