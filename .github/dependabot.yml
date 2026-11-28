@@ -1,18 +1,22 @@
 # Dependabot: keeps the GitHub Actions pins current.
 #
-# Every third-party `uses:` in .github/workflows is pinned to a full 40-hex commit sha with
-# the version it was taken from as a comment (`owner/action@<sha> # vX.Y.Z`), so a tag that
-# is moved later cannot change what a workflow runs. Dependabot bumps the sha and the comment
+# Every third-party `uses:` in .github/workflows and .github/actions/* is pinned to a full
+# 40-hex commit sha with the version it was taken from as a comment
+# (`owner/action@<sha> # vX.Y.Z`), so a tag that is moved later cannot change what a
+# workflow runs. Dependabot bumps the sha and the comment
 # together: one grouped PR a week, a release only once it is 3 days old. Each bump PR is
 # reviewed and merged like any other change (.github/ is CODEOWNER-protected).
 #
 # dtolnay/rust-toolchain has no release tags: it is pinned to a master commit with
 # `toolchain: stable` passed explicitly. Dependabot follows an untagged sha along its branch;
 # if no bump for it ever shows up, move that pin by hand.
+#
+# .github/actions/setup-flutter fetches subosito/flutter-action at a sha held in a run
+# step's env (FA_SHA), not in a `uses:`, so Dependabot cannot bump it: move it by hand.
 version: 2
 updates:
   - package-ecosystem: github-actions
-    directory: /
+    directories: ["/", "/.github/actions/*"]
     schedule:
       interval: weekly
     cooldown:
