@@ -27,6 +27,14 @@
 #     non-zero ONLY on an internal failure to produce a verdict. To keep the gate fail-closed
 #       without ever surfacing a non-verdict (a missing `claude`, a timeout, unparseable
 #       output) as an "approve", those cases write a BLOCK verdict and exit 0.
+#     3 when the installed `claude` cannot run the judge isolated (its --help does not list
+#       --tools, --mcp-config and --strict-mcp-config). The script stops before any model
+#       call, writes a BLOCK verdict for the trail, and the non-zero exit fails the check.
+#
+# ISOLATION: the judge needs no tools (the diff is inline), so it runs with none
+# (`--tools ""`) and with no MCP servers (`--strict-mcp-config` plus an empty
+# `--mcp-config`). Its only input is the prompt assembled below. The flag names were checked
+# against `claude --help` of Claude Code 2.1.332.
 #
 # The rubric below is the actual gate policy. Bias toward BLOCK when uncertain — a human will
 # pick it up. The judge reads the diff as DATA; it never executes PR code.
@@ -55,6 +63,19 @@ command -v python3 >/dev/null 2>&1 || fail_closed "python3 not available to pars
 [ -f "$DIFF_PATH" ] || fail_closed "diff '$DIFF_PATH' not found"
 [ -f "$META_PATH" ] || fail_closed "meta '$META_PATH' not found"
 command -v claude  >/dev/null 2>&1 || fail_closed "the 'claude' CLI is not on PATH (needs a self-hosted runner with Claude Code installed + logged in)"
+
+# --- isolation flags: refuse (exit 3, before any model call) unless this claude has them ---
+CLAUDE_HELP="$(claude --help 2>&1)" || true
+for flag in '--tools <' '--mcp-config <' '--strict-mcp-config'; do
+  # A here-string, not a pipe: under pipefail, grep -q exiting early could fail the pipe.
+  if ! grep -qE -e "^[[:space:]]+${flag}" <<<"$CLAUDE_HELP"; then
+    reason="the installed claude ($(claude --version 2>/dev/null | head -n 1)) does not list ${flag%% <} in --help; the judge must run with no tools and no MCP servers"
+    jq -n --arg s "llm-review refused: ${reason}" \
+      '{verdict:"block", risk:10, summary:$s}' > "$OUT_PATH" 2>/dev/null || true
+    echo "llm-review: ${reason}. Refusing to run the judge." >&2
+    exit 3
+  fi
+done
 
 PR_TITLE="$(jq -r '.title // ""' "$META_PATH")"
 PR_BODY="$(jq -r '.body // ""' "$META_PATH")"
@@ -87,9 +108,10 @@ trap 'rm -f "$PROMPT_FILE"' EXIT
   cat "$DIFF_PATH"
 } > "$PROMPT_FILE"
 
-# Headless Claude Code. No tools needed — the diff is supplied inline as text — and in `-p`
-# mode an unapproved tool call is denied rather than prompting, so it cannot hang.
-CLAUDE_ARGS=(-p)
+# Headless Claude Code, isolated (see ISOLATION above): no built-in tools and no MCP servers.
+# `--tools` and `--mcp-config` take a list, so each is followed by another option, never by a
+# positional argument (the prompt comes in on stdin).
+CLAUDE_ARGS=(-p --tools "" --mcp-config '{"mcpServers":{}}' --strict-mcp-config)
 [ -n "$MODEL" ] && CLAUDE_ARGS+=(--model "$MODEL")
 
 RAW="$(timeout "$TIMEOUT_S" claude "${CLAUDE_ARGS[@]}" < "$PROMPT_FILE" 2>/dev/null)"

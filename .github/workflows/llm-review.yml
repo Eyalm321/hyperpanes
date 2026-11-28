@@ -41,9 +41,20 @@ name: llm-review
 #     because GitHub reports a job skipped by `if:` as a success to a required check, and two
 #     jobs named `llm-review` would leave the required check two check runs to choose from.
 #   * keeps the checkout token out of .git/config (persist-credentials: false).
+#   * runs the judge with no tools and no MCP servers (scripts/llm-review.sh: `--tools ""`,
+#     `--strict-mcp-config` and an empty `--mcp-config`). If the runner's claude does not list
+#     those flags, the script exits non-zero before any model call and the check fails.
+#   * keeps the model's summary off the log: the `::error::` line carries only the verdict and
+#     the risk; the summary goes to the step summary and the verdict.json artifact.
 # The judge still reads PR-written text (diff, title, body) as its input, so its verdict is
 # advice for the gate, not a trust boundary: CODEOWNERS review on risky paths stays the hard
 # stop.
+#
+# Arming order (docs/auto-merge.md §7): until vars.AUTOMERGE_ENABLED is "true" this job is
+# skipped, and GitHub counts a job skipped by `if:` as a success, so a required `llm-review`
+# check gates nothing before arming. Arm only once the runner's claude lists the isolation
+# flags above, and make `llm-review` a required check after arming (or in the same step),
+# never before.
 
 on:
   pull_request:
@@ -162,6 +173,10 @@ jobs:
           VERDICT="$(jq -r '.verdict // "block"' verdict.json)"
           RISK="$(jq -r '.risk // "n/a"' verdict.json)"
           SUMMARY="$(jq -r '.summary // "(no summary)"' verdict.json)"
+          # Only fixed words and digits reach the log: the model's summary goes to the step
+          # summary (and the verdict.json artifact), never to stdout or an annotation.
+          case "$VERDICT" in approve | block) ;; *) VERDICT="block" ;; esac
+          case "$RISK" in '' | *[!0-9]*) RISK="n/a" ;; esac
           echo "verdict=${VERDICT} risk=${RISK}"
           {
             echo "### 🤖 LLM review"
@@ -175,7 +190,7 @@ jobs:
             echo "llm-review APPROVED"
             exit 0
           fi
-          echo "::error::llm-review BLOCKED (risk ${RISK}): ${SUMMARY}"
+          echo "::error::llm-review BLOCKED (risk ${RISK}); the judge's summary is in the step summary"
           exit 1
 
       # Determinism / auditability: keep the verdict as a workflow artifact so every

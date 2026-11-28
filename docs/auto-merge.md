@@ -247,16 +247,26 @@ billed against your **Claude Code subscription** — there is no `ANTHROPIC_API_
 metered API call. It feeds the rubric + PR title/body + capped diff to `claude` on stdin and
 parses the returned `{verdict,risk,summary}`. It is **fail-closed**: a missing/unauthenticated
 `claude`, a timeout, or unparseable output each write a `block` verdict (exit 0) — it can never
-accidentally approve. **This is why `llm-review` must run on a self-hosted runner with Claude
+accidentally approve. The judge runs with **no tools and no MCP servers** (`--tools ""`,
+`--strict-mcp-config` and an empty `--mcp-config`; flag names checked against `claude --help`
+of Claude Code 2.1.332). If the installed `claude` does not list those three flags in its
+`--help`, the script writes a `block` verdict and exits 3 before any model call, so the check
+fails. **This is why `llm-review` must run on a self-hosted runner with Claude
 Code installed and logged in** — the workflow pins `runs-on: [self-hosted, claude]`; a cloud
 github-hosted runner has no Claude Code session and the gate fails closed.
 
 Notes:
 - It is a **status check, not a PR approval** — a failing judgment holds the merge without
   consuming the code-owner review slot (§4 of the original rationale).
-- It runs on `pull_request` / `merge_group` (base-repo context) and reads the diff as data,
-  never executing PR code, so a malicious PR can't rewrite the rubric or reach the runner's
-  Claude Code session.
+- It runs on `pull_request` / `merge_group` (base-repo context). It checks out the **base**
+  commit and runs `scripts/llm-review.sh` from there, so a PR cannot change the script or the
+  rubric that judges it. The PR's diff, title and body are data: they reach the shell only
+  through `env:` and reach the judge only as prompt text. The workflow's header comment lists
+  the details.
+- Fork PRs never reach the self-hosted runner: once armed, they fail `llm-review` on a
+  GitHub-hosted runner ("fork PRs need a maintainer-run review").
+- The model's summary is shown in the job summary and the `llm-review-verdict` artifact, never
+  in the log or on the `::error::` annotation.
 - Model routing: optional `vars.LLM_REVIEW_MODEL` is a Claude Code alias (`opus`/`sonnet`/
   `haiku`); leave it unset to use the runner's default model, or set `opus` for the strongest
   judgment.
@@ -279,11 +289,18 @@ Lowest-risk order to turn the guardrails on:
    fails the protected-path guardrail, and a 500-line diff fails the size cap.
 4. **Validate `llm-review`**: on a runner WITHOUT Claude Code it emits `block` (fail-closed) —
    confirm the check fails and `verdict.json` is uploaded. On the `claude`-labelled runner with
-   Claude Code logged in, confirm it produces a real verdict, then tune the rubric until its
-   block rate on known-good human PRs is ~0.
-5. **Require all three checks** in the ruleset (§2): `verify`, `merge-guard`, `llm-review`.
-   Set `AUTOMERGE_ENABLED=true` and start with `AUTOMERGE_PER_HOUR=3`; let a handful of agent
-   PRs self-merge and watch trunk. Raise the budget as confidence grows.
+   Claude Code logged in, first confirm `claude --help` there lists `--tools`, `--mcp-config`
+   and `--strict-mcp-config` (without them the judge refuses to run and the check fails), then
+   confirm it produces a real verdict, then tune the rubric until its block rate on known-good
+   human PRs is ~0. **Arming waits on this step:** don't set `AUTOMERGE_ENABLED=true` until
+   the runner's `claude` runs the judge with no tools.
+5. **Arm, then require.** Set `AUTOMERGE_ENABLED=true` (start with `AUTOMERGE_PER_HOUR=3`),
+   then require all three checks in the ruleset (§2): `verify`, `merge-guard`, `llm-review`.
+   `llm-review` becomes a required check only **after** arming (or in the same step): while
+   `AUTOMERGE_ENABLED` is unset its job is skipped, and GitHub counts a job skipped by `if:`
+   as a success for a required check, so a required `llm-review` gates nothing before
+   arming. Let a handful of agent PRs self-merge and watch trunk. Raise the budget as
+   confidence grows.
 
 Phase-6 acceptance checklist:
 
