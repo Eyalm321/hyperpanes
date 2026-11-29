@@ -28,7 +28,7 @@ uuid = { version = "1", features = ["v4"] }
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 subtle = "2"      # constant-time master-token compare (timingSafeEqual parity)
-rand = "0.8"      # 32-random-byte hex master token
+rand = "0.10"      # 32-random-byte hex master token
 # --- Phase 2: durable work queue (control/work.rs) ---
 # SQLite-with-WAL is the design's chosen store (atomic competing-consumers claim,
 # indexed visibility-timeout reap, count-by-state); `bundled` compiles the
