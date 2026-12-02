@@ -2,7 +2,7 @@
 
 A per-project **goal** layer, run as a **standing agent org** (not a Rust driver loop). A goal is
 free text you type; a long-lived per-project **goals orchestrator** owns the goal list; it spawns a
-per-goal **spec agent** (fable/opus) that writes a spec and fans out **impl agents** (sonnet[1m]);
+per-goal **spec agent** (opus) that writes a spec and fans out **impl agents** (sonnet[1m]);
 impl agents report up, the spec agent reports to the goals orchestrator, the orchestrator
 adds/updates goals, and the loop continues 24/7. Durable subtask execution rides the existing work queue; the org survives crashes
 via the session daemon + `claude --resume`; it keeps running past account limits by rotating across
@@ -26,7 +26,7 @@ Ctrl+Shift+P → "New goal…" → pick project → free-text intent
 Goals orchestrator        headless · per-project · launched in project cwd · LONG-LIVED · loops
    │   owns the goal list; ingests new goals + spec-agent reports; add/updates goals
    ▼  spawns one per goal
-Spec agent                fable/opus · per-goal · headed · torn down when goal terminal
+Spec agent                opus · per-goal · headed · torn down when goal terminal
    │   writes a spec (outcome + acceptance + dependency-ordered breakdown) → fan-out
    ▼
 Impl agents               sonnet[1m] · per-subtask ──report──▶ spec agent ──report──▶ goals-orch → loop
@@ -51,7 +51,7 @@ sandboxing = scoped tokens (`scope.rs`, `tokens.rs`).
 | Wedge detection | Rust heuristic vs LLM | **LLM decides** — the orchestrator/watchdog reads the pane (`read_pane` + liveness) and judges stuck vs working. No brittle output-quiescence timer |
 | Budget | cap on tokens/$ | **No budget breaker** (explicit). Stops are: acceptance-pass, human cancel, or all accounts exhausted |
 | 24/7 survival | how to outlast limits | **Rotate 3 Claude accounts** on session/weekly limit, per-pane |
-| Models | which tier | spec agent fable/opus (opus[1m] for hard goals, fable-5 for lighter), impl agents sonnet[1m]; goals-orch = default opus (no budget concern) |
+| Models | which tier | spec agent opus (opus[1m]; never Fable), impl agents sonnet[1m]; goals-orch = default opus (no budget concern) |
 
 > ⚠️ **Surfaced, accepted:** no budget breaker + re-planning loop + auto-rotate means a wedged or
 > looping goal can silently drain **all three accounts** unattended. Intended — the watchdog +
@@ -137,7 +137,7 @@ All fns exist in `work.rs`; nothing calls them.
      new/updated goal spawn a spec agent; ingest spec-agent reports; add/update goals; run the
      **wedge watchdog** (periodically `read_pane` its spec/impl panes, judge stuck, re-prompt or
      `restart_pane resume:true`, escalate after N).
-   - *spec agent* (`SPEC.md`) — fable/opus, per goal: write a spec (outcome + acceptance +
+   - *spec agent* (`SPEC.md`) — opus, per goal: write a spec (outcome + acceptance +
      dependency-ordered breakdown) → enqueue subtasks (with `dependsOn` DAG) → `spawn_workers` /
      fan-out impl agents → collect reports → **re-spec** on surprise → report to goals-orch → exit.
    - *impl agent* (`IMPL.md`) — sonnet[1m], per subtask: claim via the runner, build in its
@@ -161,13 +161,13 @@ All fns exist in `work.rs`; nothing calls them.
 
 Reviewed against Anthropic's [advisor tool](https://platform.claude.com/docs/en/agents-and-tools/tool-use/advisor-tool)
 and the [plan-big/execute-small cookbook](https://github.com/anthropics/claude-cookbooks/blob/main/managed_agents/CMA_plan_big_execute_small.ipynb).
-The org already **is** the coordinator pattern (fable/opus plans, sonnet executes, context isolated
+The org already **is** the coordinator pattern (opus plans, sonnet executes, context isolated
 per worktree pane, distilled reports up) — on durability (SQLite queue, daemon resume, account
 rotation) we're ahead of both. Imported the rest as persona edits (`SKILL/SPEC/IMPL.md`):
 
 | Import | Source | Change |
 |---|---|---|
-| **Advisor consult** | advisor tool | Static tiers → mid-task escalation. An impl agent (sonnet) that hits a strategic fork consults its **live spec agent** (opus/fable) over the existing message bus (`send_message`/`read_messages`) and continues on sonnet — opus-grade decisions at sonnet rates, instead of guessing or a full nack→re-spec round-trip. Spec agent stamps `advisor=<paneId>` on every payload; the same channel runs spec→orchestrator. |
+| **Advisor consult** | advisor tool | Static tiers → mid-task escalation. An impl agent (sonnet) that hits a strategic fork consults its **live spec agent** (opus) over the existing message bus (`send_message`/`read_messages`) and continues on sonnet — opus-grade decisions at sonnet rates, instead of guessing or a full nack→re-spec round-trip. Spec agent stamps `advisor=<paneId>` on every payload; the same channel runs spec→orchestrator. |
 | **Don't decompose when it doesn't pay** | cookbook #9 | Spec agent implements a small/atomic goal inline (or 1 subtask) rather than always fanning out — our worktree+`claude`-boot floor is far higher than a web-fetch worker. |
 | **Right-size briefs** | cookbook #7 (delegation floor cost) | Batch trivia into one subtask; don't dedicate a worktree agent to a two-line edit. |
 | **Verify the premise, not just the artifact** | cookbook #8 | Spec agent sanity-checks its own decomposition (missing subtasks? premise true?) before fan-out — acceptance only audits what got built. |

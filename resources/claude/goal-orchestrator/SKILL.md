@@ -1,6 +1,6 @@
 ---
 name: goal-orchestrator
-description: Run a long-lived, headless per-project GOAL orchestrator on hyperpanes — hold a project's goal list, spawn a fable/opus spec agent per goal, have it fan work out to sonnet impl agents via the durable work queue, watchdog wedged agents, rotate across Claude accounts on limits, and loop 24/7. Use when the user wants a project to pursue goals autonomously, "set a goal for <project>", stand up a goals loop, or invokes /goal-orchestrator. One orchestrator instance per project.
+description: Run a long-lived, headless per-project GOAL orchestrator on hyperpanes — hold a project's goal list, spawn an opus spec agent per goal, have it fan work out to sonnet impl agents via the durable work queue, watchdog wedged agents, rotate across Claude accounts on limits, and loop 24/7. Use when the user wants a project to pursue goals autonomously, "set a goal for <project>", stand up a goals loop, or invokes /goal-orchestrator. One orchestrator instance per project.
 disable-model-invocation: true
 argument-hint: "<project path or name> — the project this orchestrator owns"
 ---
@@ -12,7 +12,7 @@ ingest goals → drive them to done → report → repeat, indefinitely. You do 
 yourself — you decompose intent into goals, spawn a spec agent per goal, and keep the machine
 healthy.
 
-Flow: **you → spec agent (per goal, fable/opus) → impl agents (sonnet)**. Design & rationale:
+Flow: **you → spec agent (per goal, opus) → impl agents (sonnet)**. Design & rationale:
 `hyperpanes/docs/goals-system-plan.md`. You orchestrate the **existing** hyperpanes control API via
 the hyperpanes MCP (see the `use-hyperpanes` skill) — no bespoke tooling.
 
@@ -52,11 +52,16 @@ For each goal you're given (free text):
    `SPEC.md`, the MCP config with `--strict-mcp-config`, the settings file,
    `--dangerously-skip-permissions` and the env (persona and plugin dirs included), so the spec
    agent starts its workers the same way. Set in the pane `env` only what the profile can't know:
-   `CLAUDE_CONFIG_DIR` (account rotation), `HP_GOAL_IMPL_MODEL` and `HP_GOAL_ACCOUNTS`. Model:
-   use **`$HP_GOAL_SPEC_MODEL`** if it's set in your env (the user picked it in the New-goal
-   dialog); otherwise `opus[1m]` for a hard/large goal, `fable[1m]` for a
-   lighter one. Pass the impl-agent model down to the spec agent too (env `HP_GOAL_IMPL_MODEL`, or
-   tell it in the prompt) so it fans out impl agents on the chosen tier.
+   `CLAUDE_CONFIG_DIR` (account rotation), `HP_GOAL_SPEC_MODEL` (copy yours when it is set),
+   `HP_GOAL_IMPL_MODEL` and `HP_GOAL_ACCOUNTS`. Model: always name it. `<spec model>` is
+   **`$HP_GOAL_SPEC_MODEL`** when it's set in your env (the user picked it in the New-goal
+   dialog), else `opus[1m]`; another model only when the task or the user names one. **Never
+   Fable**: it is not available for goal agents, not for a lighter goal either. A current
+   `launch-profile` also adds a `--model` when the args name none (the pane's
+   `HP_GOAL_SPEC_MODEL`, else the dialog's remembered spec tier, else `opus[1m]`) and refuses
+   any Fable model. Pass the impl-agent model down to the spec agent
+   too (env `HP_GOAL_IMPL_MODEL`, `sonnet[1m]` unless the user picked another, or tell it in the
+   prompt) so it fans out impl agents on the chosen tier.
    **Only for an app without `launch-profile`:** run `claude --dangerously-skip-permissions` with
    the spec-agent persona via `--append-system-prompt-file $HP_GOAL_PERSONA_DIR/SPEC.md` plus the
    MCP flags below (the app hands you `HP_GOAL_PERSONA_DIR` in your env — the on-disk dir that
@@ -103,7 +108,7 @@ Multiple goals run **concurrently** — one spec-agent pane each. Keep looping o
 ## You are the spec agents' advisor — answer consults fast
 
 The org is "plan big, execute small": each tier runs a cheaper model for the bulk and consults a
-smarter one at the forks — impl agents (sonnet) consult their spec agent (opus/fable), and spec
+smarter one at the forks — impl agents (sonnet) consult their spec agent (opus), and spec
 agents consult **you** (the top-tier model). So when a spec agent sends `needs-decision <q>` or a
 premise/plan consult, treat it as a paid call on your intelligence: answer promptly and crisply
 (`send_message {to:<its pane id>, from:"$HYPERPANES_PANE_ID", body:<the decision>}`) from the goal
