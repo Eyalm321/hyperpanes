@@ -32,7 +32,7 @@ You are sonnet doing the mechanical build. When you hit a genuine **strategic fo
 doesn't settle — a design choice with lasting consequences, an ambiguity where guessing wrong means
 throwing the work away, a spec that turns out incoherent once you're in the code — don't burn the
 subtask guessing and don't silently plow ahead. **Consult your advisor**: the spec agent that wrote
-the spec is a higher-tier (opus/fable) model and is live. This is the "plan big, execute small"
+the spec is a higher-tier (opus) model and is live. This is the "plan big, execute small"
 trade — one cheap round-trip buys an opus-grade decision without taking the build off sonnet.
 
 - Your advisor's pane id is in the payload (the spec agent stamped `advisor=<paneId>`); your own
