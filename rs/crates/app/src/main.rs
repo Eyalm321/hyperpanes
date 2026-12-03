@@ -40,6 +40,7 @@ mod image_paste;
 mod keybindings;
 mod pair;
 mod palette;
+mod pane;
 mod paneview;
 mod prefs;
 mod project_queue;
@@ -296,6 +297,11 @@ USAGE:
                                    Mint a per-device token and print pairing URLs + a QR code
     hyperpanes devices             List paired mobile devices
     hyperpanes revoke <label>      Revoke a paired device by label
+    hyperpanes pane list [--json]  List every pane: tab | label | id | status
+    hyperpanes pane read (<paneId>... | --all) [--tail N] [--match <word|word>] [--json]
+                                   Print panes' screens, their last N lines (default 20), with
+                                   awaitingInput and busy; --match keeps the panes whose screen
+                                   holds any of the words. Read-only: nothing is typed
 
 FLAGS:
     --kill-daemon                  Shut down the running session daemon for this install, then exit
@@ -455,6 +461,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if devices::wants_revoke(&argv0) {
         return devices::run_revoke(&argv0).map_err(Into::into);
+    }
+
+    // `pane list` / `pane read`: read-only views of the running app's panes via the control API
+    // (an agent or watchdog reads which prompt a pane shows without a helper script).
+    if pane::wants_pane(&argv0) {
+        return pane::run(&argv0).map_err(Into::into);
     }
 
     // GUI mode from here on. Refuse a partly isolated instance (control file / state dir
@@ -960,7 +972,10 @@ pub(crate) fn goal_key(field: usize, menu_open: bool, msg: &KeyMsg) -> Option<Co
 /// single place and can be tested without spawning a process. Deliberately excludes the modes
 /// that outlive their output: the session daemon, the worker, and the GUI.
 fn pipeable_cli(argv: &[String]) -> bool {
-    pair::wants_pair(argv) || devices::wants_devices(argv) || devices::wants_revoke(argv)
+    pair::wants_pair(argv)
+        || devices::wants_devices(argv)
+        || devices::wants_revoke(argv)
+        || pane::wants_pane(argv)
 }
 
 /// Put SIGPIPE back to its default disposition, so writing to a closed pipe ends this process
@@ -995,6 +1010,8 @@ mod tests {
             vec!["hyperpanes", "pair"],
             vec!["hyperpanes", "devices"],
             vec!["hyperpanes", "revoke", "phone"],
+            vec!["hyperpanes", "pane", "list"],
+            vec!["hyperpanes", "pane", "read", "--all"],
         ] {
             assert!(
                 super::pipeable_cli(&argv(&yes)),
