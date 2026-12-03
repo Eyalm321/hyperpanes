@@ -46,10 +46,12 @@ struct ReadArgs {
 }
 
 /// A pane id as the control API names it (`pane-<uuid>`, or a bare uuid): letters, digits, `-`,
-/// `_` and `.` only, so it goes into the request path as written.
+/// `_` and `.` only, so it goes into the request path as written. An id of dots alone is no id:
+/// URL parsing reads `.` and `..` as path segments (`/panes/../output` becomes `/output`).
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && !id.starts_with('-')
+        && !id.chars().all(|c| c == '.')
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
@@ -426,6 +428,10 @@ mod tests {
             vec!["hyperpanes", "pane", "read", "p1", "--match", " | "],
             vec!["hyperpanes", "pane", "read", "../state"],
             vec!["hyperpanes", "pane", "read", "p1?x=1"],
+            vec!["hyperpanes", "pane", "read", ".."],
+            vec!["hyperpanes", "pane", "read", "."],
+            vec!["hyperpanes", "pane", "read", "..."],
+            vec!["hyperpanes", "pane", "read", "p1", ".."],
             vec!["hyperpanes", "pane", "read", "--input", "p1"],
         ] {
             assert!(parse(&argv(&bad)).is_err(), "{bad:?}");
