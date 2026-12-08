@@ -21,6 +21,12 @@
 //!   `.fingerprint/<name>-<hash>/`. Cargo never deletes old variants itself, so a target used
 //!   daily would otherwise grow without bound. A unit used within the window is never removed,
 //!   even if the target stays over the cap (that is logged).
+//! - T13733: a unit unused for [`UNIT_IDLE_MAX_AGE`] (`$HYPERPANES_SHARED_TARGET_UNIT_IDLE`, `0` = off) is
+//!   removed whatever the target's size, so a small target does not keep old variants forever.
+//! - T13733: all targets together are held to [`TOTAL_MAX_BYTES`] (`$HYPERPANES_SHARED_TARGETS_MAX`, `0` =
+//!   off): over it, units are removed least recently used first ACROSS the targets, after each target's own
+//!   rules. A target cargo is building in counts toward the total but is not pruned.
+//! - Neither ever removes a unit used within [`TARGET_MIN_IDLE`].
 //! - A target cargo is building in (a held `<profile>/.cargo-lock` flock) is never touched.
 //! - Only a cargo target is touched at all: a dir holding cargo's `CACHEDIR.TAG` signature and a
 //!   `debug/` or `release/` profile. Anything else under the root is left alone and reported.
@@ -58,6 +64,18 @@ pub const TARGET_MAX_BYTES: u64 = 40 * (1 << 30);
 /// A unit must be unused this long before the size cap may prune it.
 pub const TARGET_MIN_IDLE: Duration = Duration::from_secs(2 * 24 * 3600);
 
+/// T13733: a unit unused this long is removed whatever its target's size.
+pub const UNIT_IDLE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// T13733: the size budget of all shared targets together.
+pub const TOTAL_MAX_BYTES: u64 = 80 * (1 << 30);
+
+/// Env var overriding [`UNIT_IDLE_MAX_AGE`] (`7d`, `168h`, seconds; `0` = off).
+pub const UNIT_IDLE_ENV: &str = "HYPERPANES_SHARED_TARGET_UNIT_IDLE";
+
+/// Env var overriding [`TOTAL_MAX_BYTES`] (`80G`; `0` = off).
+pub const TOTAL_MAX_ENV: &str = "HYPERPANES_SHARED_TARGETS_MAX";
+
 /// Env var overriding [`TARGET_MAX_BYTES`] (bytes or K/M/G/T binary units; `0` = off).
 pub const MAX_ENV: &str = "HYPERPANES_SHARED_TARGET_MAX";
 
@@ -86,6 +104,12 @@ pub struct SharedSweep {
     pub idle_targets: Vec<(PathBuf, u64)>,
     /// Targets pruned (or, dry, to be pruned) to fit the size cap, or still over it.
     pub pruned: Vec<PrunedTarget>,
+    /// T13733: per target, the units unused past the unit idle age (removed whatever the size).
+    pub idle_units: Vec<IdleUnits>,
+    /// T13733: the pruning of all targets together to the total budget, when they were over it.
+    pub budget: Option<BudgetPrune>,
+    /// T13733: every swept target's size at the start, and after (estimated in a dry run).
+    pub sizes: Vec<TargetSize>,
     /// Targets skipped because cargo is building in them.
     pub busy: Vec<PathBuf>,
     /// Dirs under the root that are no cargo target (no `CACHEDIR.TAG` signature, or no profile):
@@ -113,6 +137,39 @@ pub struct PrunedTarget {
     pub still_over: bool,
 }
 
+/// T13733: the units of one target unused past the unit idle age.
+#[derive(Debug, PartialEq, Eq)]
+pub struct IdleUnits {
+    pub target: PathBuf,
+    /// Units removed (or, dry, to be removed), and their bytes.
+    pub units: usize,
+    pub freed: u64,
+    /// The idle age applied: the larger of the unit idle age and the min idle floor.
+    pub idle: Duration,
+}
+
+/// T13733: the pruning of all targets together to the total budget.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BudgetPrune {
+    pub budget: u64,
+    /// All targets' size before this step (after each target's own rules), and after.
+    pub before: u64,
+    pub after: u64,
+    /// Per target the units removed (or, dry, to be removed) and their bytes; only targets with some.
+    pub per_target: Vec<(PathBuf, usize, u64)>,
+    pub min_idle: Duration,
+    /// Still over the budget: the rest was used within `min_idle`, or sits in a busy target.
+    pub still_over: bool,
+}
+
+/// T13733: one swept target's size at the start of the sweep, and after it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TargetSize {
+    pub target: PathBuf,
+    pub before: u64,
+    pub after: u64,
+}
+
 impl SharedSweep {
     /// Bytes removed (or, dry, removable).
     pub fn freed(&self) -> u64 {
@@ -122,6 +179,11 @@ impl SharedSweep {
             .map(|(_, n)| *n)
             .sum::<u64>()
             + self.pruned.iter().map(|p| p.freed).sum::<u64>()
+            + self.idle_units.iter().map(|p| p.freed).sum::<u64>()
+            + self
+                .budget
+                .as_ref()
+                .map_or(0, |b| b.per_target.iter().map(|(_, _, n)| *n).sum::<u64>())
     }
 }
 
@@ -134,6 +196,10 @@ pub struct SweepAges {
     pub max_bytes: u64,
     /// Minimum unused time before the size cap may prune a unit.
     pub min_idle: Duration,
+    /// T13733: a unit unused this long goes whatever the size; zero = off.
+    pub unit_idle: Duration,
+    /// T13733: the budget of all targets together in bytes; `0` = off.
+    pub total_bytes: u64,
 }
 
 impl Default for SweepAges {
@@ -143,6 +209,8 @@ impl Default for SweepAges {
             idle_target: TARGET_IDLE_MAX_AGE,
             max_bytes: TARGET_MAX_BYTES,
             min_idle: TARGET_MIN_IDLE,
+            unit_idle: UNIT_IDLE_MAX_AGE,
+            total_bytes: TOTAL_MAX_BYTES,
         }
     }
 }
@@ -178,6 +246,13 @@ impl SweepAges {
         }
         if let Some(v) = get(MIN_IDLE_ENV).filter(|v| !v.trim().is_empty()) {
             a.min_idle = parse_idle(&v).map_err(|e| format!("{MIN_IDLE_ENV}: {e}"))?;
+        }
+        if let Some(v) = get(UNIT_IDLE_ENV).filter(|v| !v.trim().is_empty()) {
+            a.unit_idle = parse_idle(&v).map_err(|e| format!("{UNIT_IDLE_ENV}: {e}"))?;
+        }
+        if let Some(v) = get(TOTAL_MAX_ENV).filter(|v| !v.trim().is_empty()) {
+            a.total_bytes = crate::worktree_store::parse_size(&v)
+                .map_err(|e| format!("{TOTAL_MAX_ENV}: {e}"))?;
         }
         Ok(a)
     }
@@ -366,14 +441,22 @@ fn sweep_with(
         rep.refused = Some(why);
         return rep;
     }
+    // T13733: each swept target's lock is held to the end, through the budget step across the targets.
+    let mut holds: Vec<Held> = Vec::new();
+    // The units left after each target's own rules, for the budget step: (index into rep.sizes, unit).
+    let mut pool: Vec<(usize, Unit)> = Vec::new();
+    // Bytes of the targets the budget step may not prune (cargo is building in them).
+    let mut busy_bytes = 0u64;
     for target in subdirs(root) {
         if !is_cargo_target(&target) {
             rep.not_targets.push(target);
             continue;
         }
         let profiles = profile_dirs(&target);
-        // Held until this target is done: dropped at the end of the loop body.
         let Some(held) = lock_target(&profiles, dry_run) else {
+            if ages.total_bytes > 0 {
+                busy_bytes += measure(std::slice::from_ref(&target), &mut HashSet::new());
+            }
             rep.busy.push(target);
             continue;
         };
@@ -388,6 +471,8 @@ fn sweep_with(
             }
             continue;
         }
+        let start = measure(std::slice::from_ref(&target), &mut HashSet::new());
+        let mut gone = 0u64;
         for profile in &profiles {
             // Only a real dir: a symlinked `incremental` would lead the removals out of the target.
             let incremental = profile.join("incremental");
@@ -399,17 +484,150 @@ fn sweep_with(
                     let size = slot_usage(&session);
                     if dry_run || remove(&session) {
                         rep.incremental.push((session, size));
+                        gone += size;
                     }
                 }
             }
         }
-        if let Some(p) = prune_to_cap(&target, &profiles, now, ages, dry_run) {
+        let mut units =
+            if ages.unit_idle > Duration::ZERO || ages.max_bytes > 0 || ages.total_bytes > 0 {
+                let mut u = collect_units(&profiles);
+                u.sort_by_key(|u| u.last_use);
+                u
+            } else {
+                Vec::new()
+            };
+        if ages.unit_idle > Duration::ZERO {
+            let idle = ages.unit_idle.max(ages.min_idle);
+            let (n, freed) = remove_units(&mut units, dry_run, |u, _| {
+                older_than(Some(u.last_use), now, idle)
+            });
+            if n > 0 {
+                gone += freed;
+                rep.idle_units.push(IdleUnits {
+                    target: target.clone(),
+                    units: n,
+                    freed,
+                    idle,
+                });
+            }
+        }
+        // The size the cap sees: measured after real removals, estimated in a dry run.
+        let current = if dry_run {
+            start.saturating_sub(gone)
+        } else {
+            measure(std::slice::from_ref(&target), &mut HashSet::new())
+        };
+        if let Some(p) = prune_to_cap(&target, &mut units, current, now, ages, dry_run) {
+            gone += p.freed;
             rep.pruned.push(p);
         }
-        #[cfg(not(windows))]
-        drop(held);
+        let index = rep.sizes.len();
+        rep.sizes.push(TargetSize {
+            target: target.clone(),
+            before: start,
+            after: start.saturating_sub(gone),
+        });
+        pool.extend(units.into_iter().map(|u| (index, u)));
+        holds.push(held);
     }
+    if ages.total_bytes > 0 {
+        prune_to_budget(&mut rep, pool, busy_bytes, now, ages, dry_run);
+    }
+    if !dry_run {
+        for s in rep.sizes.iter_mut() {
+            s.after = measure(std::slice::from_ref(&s.target), &mut HashSet::new());
+        }
+    }
+    drop(holds);
     rep
+}
+
+/// Removes (or, dry, plans) the units `pick` selects, walking `units` in order (least recently used
+/// first) while `pick(unit, removed so far)` holds; the removed ones leave `units`. Returns (count, bytes).
+fn remove_units(
+    units: &mut Vec<Unit>,
+    dry_run: bool,
+    mut pick: impl FnMut(&Unit, u64) -> bool,
+) -> (usize, u64) {
+    let (mut n, mut freed) = (0usize, 0u64);
+    let mut kept = Vec::with_capacity(units.len());
+    let mut stop = false;
+    for u in units.drain(..) {
+        if stop || !pick(&u, freed) {
+            stop = true;
+            kept.push(u);
+            continue;
+        }
+        let mut ok = true;
+        if !dry_run {
+            for p in &u.paths {
+                ok &= remove_entry(p);
+            }
+        }
+        if ok {
+            n += 1;
+            freed += u.bytes;
+        } else {
+            kept.push(u);
+        }
+    }
+    *units = kept;
+    (n, freed)
+}
+
+/// T13733: holds all swept targets together to `ages.total_bytes`, removing units least recently used
+/// first across the targets, never one used within `ages.min_idle`. `busy_bytes` (targets cargo is
+/// building in) count toward the total but are not pruned.
+fn prune_to_budget(
+    rep: &mut SharedSweep,
+    mut pool: Vec<(usize, Unit)>,
+    busy_bytes: u64,
+    now: SystemTime,
+    ages: SweepAges,
+    dry_run: bool,
+) {
+    let before = rep.sizes.iter().map(|s| s.after).sum::<u64>() + busy_bytes;
+    if before <= ages.total_bytes {
+        return;
+    }
+    pool.sort_by_key(|(_, u)| u.last_use);
+    let mut total = before;
+    let mut per: HashMap<usize, (usize, u64)> = HashMap::new();
+    for (i, u) in &pool {
+        if total <= ages.total_bytes || !older_than(Some(u.last_use), now, ages.min_idle) {
+            break;
+        }
+        let mut ok = true;
+        if !dry_run {
+            for p in &u.paths {
+                ok &= remove_entry(p);
+            }
+        }
+        if ok {
+            let e = per.entry(*i).or_default();
+            e.0 += 1;
+            e.1 += u.bytes;
+            total = total.saturating_sub(u.bytes);
+        }
+    }
+    let mut per_target: Vec<(PathBuf, usize, u64)> = Vec::new();
+    let mut indices: Vec<usize> = per.keys().copied().collect();
+    indices.sort_unstable();
+    for i in indices {
+        let (n, b) = per[&i];
+        let s = &mut rep.sizes[i];
+        s.after = s.after.saturating_sub(b);
+        per_target.push((s.target.clone(), n, b));
+    }
+    rep.budget = Some(BudgetPrune {
+        budget: ages.total_bytes,
+        before,
+        after: total,
+        per_target,
+        min_idle: ages.min_idle,
+        still_over: total > ages.total_bytes,
+    });
 }
 
 /// Splits `s` into (`name`, `hash`) when it ends in `-<16 hex>` optionally followed by `.ext`.
@@ -554,41 +772,25 @@ fn remove_entry(p: &Path) -> bool {
 }
 
 /// Prunes least-recently-used units of a (locked) target until it fits the size cap, never a unit
-/// used within `ages.min_idle`. `None` when pruning is off or the target is within its cap.
+/// used within `ages.min_idle`. `units` are the target's units, least recently used first; the
+/// removed ones leave it. `before` is the target's size now. `None` when pruning is off or the
+/// target is within its cap.
 fn prune_to_cap(
     target: &Path,
-    profiles: &[PathBuf],
+    units: &mut Vec<Unit>,
+    before: u64,
     now: SystemTime,
     ages: SweepAges,
     dry_run: bool,
 ) -> Option<PrunedTarget> {
-    if ages.max_bytes == 0 {
+    if ages.max_bytes == 0 || before <= ages.max_bytes {
         return None;
     }
-    let before = measure(&[target.to_path_buf()], &mut HashSet::new());
-    if before <= ages.max_bytes {
-        return None;
-    }
-    let mut units = collect_units(profiles);
-    units.sort_by_key(|u| u.last_use);
-    let mut est = before;
-    let (mut n, mut freed) = (0usize, 0u64);
-    for u in &units {
-        if est <= ages.max_bytes || !older_than(Some(u.last_use), now, ages.min_idle) {
-            break;
-        }
-        let mut ok = true;
-        if !dry_run {
-            for p in &u.paths {
-                ok &= remove_entry(p);
-            }
-        }
-        if ok {
-            n += 1;
-            freed += u.bytes;
-            est = est.saturating_sub(u.bytes);
-        }
-    }
+    let (n, freed) = remove_units(units, dry_run, |u, freed| {
+        before.saturating_sub(freed) > ages.max_bytes
+            && older_than(Some(u.last_use), now, ages.min_idle)
+    });
+    let est = before.saturating_sub(freed);
     let after = if dry_run || n == 0 {
         est
     } else {
@@ -990,9 +1192,12 @@ mod tests {
         ]
     }
 
+    /// The per-target cap alone: the unit idle age and the total budget (T13733) off.
     fn capped(max_bytes: u64) -> SweepAges {
         SweepAges {
             max_bytes,
+            unit_idle: Duration::ZERO,
+            total_bytes: 0,
             ..SweepAges::default()
         }
     }
@@ -1211,6 +1416,185 @@ mod tests {
         );
     }
 
+    /// T13733: only the unit idle age (`idle`) and the min idle floor (`min_idle`) apply.
+    fn idle_only(idle: Duration, min_idle: Duration) -> SweepAges {
+        SweepAges {
+            max_bytes: 0,
+            total_bytes: 0,
+            unit_idle: idle,
+            min_idle,
+            ..SweepAges::default()
+        }
+    }
+
+    /// T13733: only the total budget and the min idle floor apply.
+    fn budget_only(total_bytes: u64) -> SweepAges {
+        SweepAges {
+            max_bytes: 0,
+            unit_idle: Duration::ZERO,
+            total_bytes,
+            ..SweepAges::default()
+        }
+    }
+
+    #[test]
+    fn a_unit_unused_past_the_unit_idle_age_goes_whatever_the_size() {
+        // Units used 10, 9, 8, 7 and 6 days ago; the target is far under any cap.
+        let now = SystemTime::now();
+        let (root, debug, keys) = five_units("idle-units", now);
+        let rep = sweep(
+            &root,
+            None,
+            now,
+            idle_only(7 * DAY + DAY / 2, TARGET_MIN_IDLE),
+            false,
+        );
+        assert_eq!(rep.idle_units.len(), 1, "{rep:?}");
+        assert_eq!(rep.idle_units[0].units, 3);
+        assert!(rep.pruned.is_empty() && rep.budget.is_none());
+        for k in &keys[..3] {
+            assert_eq!(present(&debug, k), [false; 4], "{k}");
+        }
+        for k in &keys[3..] {
+            assert_eq!(present(&debug, k), [true; 4], "{k}");
+        }
+        assert_eq!(rep.sizes.len(), 1);
+        assert!(rep.sizes[0].after < rep.sizes[0].before);
+    }
+
+    #[test]
+    fn the_unit_idle_age_never_goes_below_the_min_idle_floor_and_zero_is_off() {
+        let now = SystemTime::now();
+        let root = scratch("idle-floor");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let key = unit(&debug, "myapp", 1, now - DAY);
+        let rep = sweep(
+            &root,
+            None,
+            now,
+            idle_only(Duration::from_secs(3600), 2 * DAY),
+            false,
+        );
+        assert!(rep.idle_units.is_empty(), "{rep:?}");
+        assert_eq!(present(&debug, &key), [true; 4]);
+        let (root, debug, keys) = five_units("idle-off", now);
+        let rep = sweep(
+            &root,
+            None,
+            now,
+            idle_only(Duration::ZERO, TARGET_MIN_IDLE),
+            false,
+        );
+        assert!(rep.idle_units.is_empty(), "{rep:?}");
+        assert!(keys.iter().all(|k| present(&debug, k) == [true; 4]));
+    }
+
+    /// Two targets `a` and `b` whose units interleave in age: a 9 and 5 days, b 8 and 4 days.
+    fn two_targets(tag: &str, now: SystemTime) -> (PathBuf, [PathBuf; 2], [String; 4]) {
+        let root = scratch(tag);
+        let a = target(&root, "a", now - DAY, now - DAY).join("debug");
+        let b = target(&root, "b", now - DAY, now - DAY).join("debug");
+        let keys = [
+            unit(&a, "alib", 1, now - 9 * DAY),
+            unit(&a, "alib", 2, now - 5 * DAY),
+            unit(&b, "blib", 3, now - 8 * DAY),
+            unit(&b, "blib", 4, now - 4 * DAY),
+        ];
+        (root, [a, b], keys)
+    }
+
+    #[test]
+    fn over_the_budget_units_go_least_recently_used_across_the_targets() {
+        let now = SystemTime::now();
+        let (root, [a, b], [a9, a5, b8, b4]) = two_targets("budget-lru", now);
+        let total = measure(&[root.join("a"), root.join("b")], &mut HashSet::new());
+        // Two units of about 100 KiB must go: the oldest of each target, not both of the older target.
+        let rep = sweep(&root, None, now, budget_only(total - 150 * 1024), false);
+        let budget = rep.budget.as_ref().expect("over budget");
+        assert!(!budget.still_over, "{budget:?}");
+        assert_eq!(budget.per_target.len(), 2, "{budget:?}");
+        assert!(budget.per_target.iter().all(|(_, n, _)| *n == 1));
+        assert_eq!(present(&a, &a9), [false; 4]);
+        assert_eq!(present(&b, &b8), [false; 4]);
+        assert_eq!(present(&a, &a5), [true; 4]);
+        assert_eq!(present(&b, &b4), [true; 4]);
+        let after: u64 = rep.sizes.iter().map(|s| s.after).sum();
+        assert!(after <= total - 150 * 1024, "{rep:?}");
+    }
+
+    #[test]
+    fn under_the_budget_or_with_it_off_nothing_goes() {
+        let now = SystemTime::now();
+        let (root, [a, b], keys) = two_targets("budget-under", now);
+        let rep = sweep(&root, None, now, budget_only(1 << 30), false);
+        assert!(rep.budget.is_none(), "{rep:?}");
+        let rep = sweep(&root, None, now, budget_only(0), false);
+        assert!(rep.budget.is_none(), "{rep:?}");
+        assert_eq!(present(&a, &keys[0]), [true; 4]);
+        assert_eq!(present(&b, &keys[2]), [true; 4]);
+    }
+
+    #[test]
+    fn the_budget_never_takes_a_unit_used_within_the_min_idle_window() {
+        let now = SystemTime::now();
+        let root = scratch("budget-recent");
+        let a = target(&root, "a", now - DAY, now - DAY).join("debug");
+        let keys: Vec<String> = (0..3u32).map(|i| unit(&a, "alib", i, now - DAY)).collect();
+        let rep = sweep(&root, None, now, budget_only(1024), false);
+        let budget = rep.budget.as_ref().expect("over budget");
+        assert!(
+            budget.still_over && budget.per_target.is_empty(),
+            "{budget:?}"
+        );
+        assert!(keys.iter().all(|k| present(&a, k) == [true; 4]));
+    }
+
+    #[test]
+    fn a_busy_target_counts_toward_the_budget_but_is_never_pruned() {
+        let now = SystemTime::now();
+        let (root, [a, b], [a9, a5, b8, b4]) = two_targets("budget-busy", now);
+        let total = measure(&[root.join("a"), root.join("b")], &mut HashSet::new());
+        let held = File::open(b.join(".cargo-lock")).unwrap();
+        held.lock().unwrap();
+        let rep = sweep(&root, None, now, budget_only(total - 150 * 1024), false);
+        assert_eq!(rep.busy.len(), 1, "{rep:?}");
+        // b's bytes count, so both of a's units go, and b's stay.
+        assert_eq!(present(&a, &a9), [false; 4]);
+        assert_eq!(present(&a, &a5), [false; 4]);
+        assert_eq!(present(&b, &b8), [true; 4]);
+        assert_eq!(present(&b, &b4), [true; 4]);
+        drop(held);
+    }
+
+    #[test]
+    fn a_dry_run_plans_the_idle_units_and_the_budget_and_deletes_nothing() {
+        let now = SystemTime::now();
+        let (root, [a, b], keys) = two_targets("budget-dry", now);
+        let total = measure(&[root.join("a"), root.join("b")], &mut HashSet::new());
+        let ages = SweepAges {
+            max_bytes: 0,
+            unit_idle: 7 * DAY,
+            total_bytes: total - 250 * 1024,
+            ..SweepAges::default()
+        };
+        let rep = sweep(&root, None, now, ages, true);
+        // a's 9-day and b's 8-day units go to the idle age; the budget then takes a's 5-day unit.
+        assert_eq!(
+            rep.idle_units.iter().map(|u| u.units).sum::<usize>(),
+            2,
+            "{rep:?}"
+        );
+        let budget = rep.budget.as_ref().expect("over budget");
+        assert_eq!(budget.per_target.len(), 1, "{budget:?}");
+        assert!(budget.per_target[0].0.ends_with("a"));
+        assert!(rep.freed() >= 3 * 100 * 1024);
+        let after: u64 = rep.sizes.iter().map(|s| s.after).sum();
+        assert_eq!(after, total - rep.freed(), "{rep:?}");
+        assert_eq!(present(&a, &keys[0]), [true; 4]);
+        assert_eq!(present(&b, &keys[2]), [true; 4]);
+    }
+
     #[test]
     fn parses_the_idle_window_and_reads_the_knobs() {
         assert_eq!(parse_idle("48h").unwrap(), 2 * DAY);
@@ -1225,6 +1609,24 @@ mod tests {
         .unwrap();
         assert_eq!(a.max_bytes, 10 << 30);
         assert_eq!(a.min_idle, Duration::from_secs(12 * 3600));
+        assert_eq!(a.unit_idle, UNIT_IDLE_MAX_AGE);
+        assert_eq!(a.total_bytes, TOTAL_MAX_BYTES);
         assert!(SweepAges::from_lookup(&|_| Some("x".into())).is_err());
+        // T13733: the unit idle age and the total budget, and 0 for off.
+        let b = SweepAges::from_lookup(&|k| match k {
+            UNIT_IDLE_ENV => Some("3d".into()),
+            TOTAL_MAX_ENV => Some("100G".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!((b.unit_idle, b.total_bytes), (3 * DAY, 100 << 30));
+        let off = SweepAges::from_lookup(&|k| match k {
+            UNIT_IDLE_ENV | TOTAL_MAX_ENV => Some("0".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!((off.unit_idle, off.total_bytes), (Duration::ZERO, 0));
+        assert_eq!(SweepAges::default().unit_idle, 7 * DAY);
+        assert_eq!(SweepAges::default().total_bytes, 80 << 30);
     }
 }
