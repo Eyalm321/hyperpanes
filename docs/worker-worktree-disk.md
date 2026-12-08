@@ -288,10 +288,13 @@ units by age and by size:
 - `HYPERPANES_SHARED_TARGET_MIN_IDLE`: how long a unit must be unused before the cap or the budget
   may remove it, as `48h`, `2d`, `90m`, `30s` or plain seconds. Default **2d**.
 
-A unit's last use is the newest atime (or mtime, when the atime is older or unavailable) of its
-files. With the usual `relatime` mount option the atime lags by at most a day, well inside the 2-day
-window. On a `noatime` mount the atime never moves, so the order falls back to least recently
-*built*: often-linked dependencies built long ago go first and are rebuilt on the next build. Sizes are on-disk usage with a hardlinked file counted once, and symlinks are never followed.
+A unit's last use is when cargo last built it: the newest mtime of its files, which cargo rewrites
+when it recompiles the unit (its `.fingerprint` dep-info and `invoked.timestamp`, its `deps`
+outputs). Not the atime: one bulk read of a whole target (a `grep -r`, a backup) gives every file
+the same fresh atime and kept every unit "used". On 2026-12-06 00:08 every file of the core, app and
+a third shared target was read at once (reader not found, T13733). The cost: a dependency that no build
+has recompiled for longer than the idle window counts as unused even when builds still link it, and
+is rebuilt once after a prune. Sizes are on-disk usage with a hardlinked file counted once, and symlinks are never followed.
 A pruned target logs one line, e.g. `app: pruned 45.6 GiB in 812 units unused >2d (111.4 GiB > cap
 40.0 GiB), now 65.8 GiB`; the unit idle age and the budget log one line per target each, and then
 every target's size before and after. An invalid value logs a warning and uses the defaults.
