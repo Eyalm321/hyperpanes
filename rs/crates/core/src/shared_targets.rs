@@ -690,8 +690,12 @@ fn measure(paths: &[PathBuf], seen: &mut HashSet<(u64, u64)>) -> u64 {
     total
 }
 
-/// Newest use of `paths`: per file `max(atime, mtime)` (so an atime older than the mtime, or an
-/// unavailable one, falls back to the mtime); per dir its mtime only (reading a dir moves its atime).
+/// Last use of a unit: the newest mtime under `paths`, i.e. the last time cargo built it (its
+/// `.fingerprint` dep-info and `invoked.timestamp`, its `deps` outputs). Not atime: one bulk read
+/// of a whole target (a `grep -r`, a backup) gives every file the same fresh atime, which kept every
+/// unit "used" (T13733: all of core, app and betterkvm read at 2026-12-06 00:08, reader unknown), and
+/// relatime moves it at most once a day anyway. A dependency compiled long ago but still linked
+/// gets its dependents' use through [`propagate_use`].
 fn newest_use(paths: &[PathBuf]) -> Option<SystemTime> {
     let mut best: Option<SystemTime> = None;
     let mut stack: Vec<PathBuf> = paths.to_vec();
@@ -699,16 +703,7 @@ fn newest_use(paths: &[PathBuf]) -> Option<SystemTime> {
         let Ok(md) = std::fs::symlink_metadata(&p) else {
             continue;
         };
-        let m = md.modified().ok();
-        let t = if md.is_dir() {
-            m
-        } else {
-            match (m, md.accessed().ok()) {
-                (Some(m), Some(a)) => Some(m.max(a)),
-                (m, a) => m.or(a),
-            }
-        };
-        best = best.max(t);
+        best = best.max(md.modified().ok());
         if md.is_dir() {
             if let Ok(rd) = std::fs::read_dir(&p) {
                 stack.extend(rd.flatten().map(|e| e.path()));
@@ -716,6 +711,80 @@ fn newest_use(paths: &[PathBuf]) -> Option<SystemTime> {
         }
     }
     best
+}
+
+/// Cargo's dependency graph of a profile, from its `.fingerprint` dir: per unit key, the
+/// fingerprints of the units it was built against (`deps` of its `<kind>-<name>.json`), and per
+/// fingerprint the unit key that holds it (its `<kind>-<name>` file: 16 hex digits, the u64's bytes
+/// in little-endian order).
+fn fingerprint_graph(fp_dir: &Path) -> (HashMap<u64, String>, HashMap<String, Vec<u64>>) {
+    let mut by_fp: HashMap<u64, String> = HashMap::new();
+    let mut deps_of: HashMap<String, Vec<u64>> = HashMap::new();
+    for e in std::fs::read_dir(fp_dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(key) = unit_key(&name, false) else {
+            continue;
+        };
+        if !is_dir(&e.path()) {
+            continue;
+        }
+        for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+            let fname = f.file_name().to_string_lossy().into_owned();
+            if fname.ends_with(".json") {
+                let Ok(text) = std::fs::read_to_string(f.path()) else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                let deps = v
+                    .get("deps")
+                    .and_then(|d| d.as_array())
+                    .into_iter()
+                    .flatten();
+                let fps = deps.filter_map(|d| d.as_array()?.get(3)?.as_u64());
+                deps_of.entry(key.clone()).or_default().extend(fps);
+            } else if !fname.starts_with("dep-") && fname != "invoked.timestamp" {
+                let Ok(text) = std::fs::read_to_string(f.path()) else {
+                    continue;
+                };
+                let hex = text.trim();
+                if hex.len() == 16 {
+                    if let Ok(n) = u64::from_str_radix(hex, 16) {
+                        by_fp.insert(n.swap_bytes(), key.clone());
+                    }
+                }
+            }
+        }
+    }
+    (by_fp, deps_of)
+}
+
+/// A unit is in use as long as anything built against it is: its last use becomes the latest of
+/// its own build and every dependent's last use, through cargo's dependency graph. A dependency
+/// cargo compiled once weeks ago and links into every build since then never reads as unused.
+fn propagate_use(fp_dir: &Path, last: &mut HashMap<String, SystemTime>) {
+    let (by_fp, deps_of) = fingerprint_graph(fp_dir);
+    // Max-propagation over a DAG settles within its depth; the bound only guards a malformed graph.
+    for _ in 0..=deps_of.len() {
+        let mut changed = false;
+        for (k, deps) in &deps_of {
+            let Some(&t) = last.get(k) else {
+                continue;
+            };
+            for fp in deps {
+                if let Some(slot) = by_fp.get(fp).and_then(|d| last.get_mut(d)) {
+                    if *slot < t {
+                        *slot = t;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 struct Unit {
@@ -748,8 +817,13 @@ fn collect_units(profiles: &[PathBuf]) -> Vec<Unit> {
                 }
             }
         }
-        for (_, paths) in units {
-            let Some(last_use) = newest_use(&paths) else {
+        let mut last: HashMap<String, SystemTime> = units
+            .iter()
+            .filter_map(|(k, paths)| Some((k.clone(), newest_use(paths)?)))
+            .collect();
+        propagate_use(&profile.join(".fingerprint"), &mut last);
+        for (k, paths) in units {
+            let Some(&last_use) = last.get(&k) else {
                 continue;
             };
             let bytes = measure(&paths, &mut HashSet::new());
@@ -1257,27 +1331,84 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_read_recently_is_kept_although_built_long_ago() {
-        // Least recently USED, not least recently built: a dependency built 10 days ago but read by
-        // every build has an old mtime and a fresh atime, and must outlive a unit last used 5 days ago.
+    fn a_fresh_atime_alone_does_not_keep_a_unit() {
+        // T13733: last use is cargo's own record (mtime), not atime. A bulk read of the whole target
+        // gave every file a fresh atime; a unit built 10 days ago must still go before one built 5
+        // days ago.
         let now = SystemTime::now();
         let root = scratch("cap-atime");
         let t = target(&root, "app", now - DAY, now - DAY);
         let debug = t.join("debug");
         let read = unit(&debug, "myapp", 1, now - 10 * DAY);
-        stamp_times(
-            &debug.join("deps").join(format!("lib{read}.rlib")),
-            now - DAY / 4,
-            now - 10 * DAY,
-        );
-        let stale = unit(&debug, "myapp", 2, now - 5 * DAY);
+        stamp_times(&debug, now - DAY / 4, now - 10 * DAY);
+        let newer = unit(&debug, "myapp", 2, now - 5 * DAY);
         let rep = sweep(&root, None, now, capped(150 * 1024), false);
         assert_eq!(rep.pruned.len(), 1, "{rep:?}");
         assert_eq!(rep.pruned[0].units, 1, "{rep:?}");
         assert_eq!(
             present(&debug, &read),
+            [false; 4],
+            "the long-unbuilt unit stayed"
+        );
+        assert_eq!(present(&debug, &newer), [true; 4], "the newer unit went");
+    }
+
+    #[test]
+    fn a_dependency_of_a_recent_build_is_in_use_although_built_long_ago() {
+        // Cargo compiles a dependency once and links it into every later build without touching it:
+        // its own mtime is old, but a unit built yesterday was built against it (its fingerprint is
+        // in that unit's `deps`), so it is in use. An unrelated unit built 5 days ago goes first.
+        let now = SystemTime::now();
+        let root = scratch("cap-graph");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let dep = unit(&debug, "dep", 1, now - 10 * DAY);
+        let app = unit(&debug, "app", 2, now - DAY);
+        let stale = unit(&debug, "old", 3, now - 5 * DAY);
+        let fp: u64 = 0xd639_3ed0_cf9e_84f5;
+        let dep_fp = debug.join(".fingerprint").join(&dep);
+        std::fs::write(dep_fp.join("lib-dep"), format!("{:016x}", fp.swap_bytes())).unwrap();
+        stamp(&dep_fp, now - 10 * DAY);
+        let app_fp = debug.join(".fingerprint").join(&app);
+        std::fs::write(
+            app_fp.join("lib-app.json"),
+            format!(r#"{{"rustc":1,"deps":[[7,"dep",false,{fp}],[8,"gone",false,99]]}}"#),
+        )
+        .unwrap();
+        stamp(&app_fp, now - DAY);
+        let rep = sweep(&root, None, now, capped(150 * 1024), false);
+        assert_eq!(rep.pruned.len(), 1, "{rep:?}");
+        assert_eq!(
+            present(&debug, &stale),
+            [false; 4],
+            "the unrelated stale unit stayed"
+        );
+        assert_eq!(
+            present(&debug, &dep),
             [true; 4],
-            "the recently read unit went"
+            "the linked dependency went"
+        );
+        assert_eq!(present(&debug, &app), [true; 4], "the recent unit went");
+    }
+
+    #[test]
+    fn a_recent_fingerprint_keeps_a_unit_built_long_ago() {
+        // Cargo rewrites a unit's fingerprint when it recompiles it: the newest mtime in the unit counts.
+        let now = SystemTime::now();
+        let root = scratch("cap-fingerprint");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let rebuilt = unit(&debug, "myapp", 1, now - 10 * DAY);
+        let fp = debug.join(".fingerprint").join(&rebuilt);
+        std::fs::write(fp.join("invoked.timestamp"), b"").unwrap();
+        stamp_times(&fp.join("invoked.timestamp"), now - DAY / 4, now - DAY / 4);
+        let stale = unit(&debug, "myapp", 2, now - 5 * DAY);
+        let rep = sweep(&root, None, now, capped(150 * 1024), false);
+        assert_eq!(rep.pruned.len(), 1, "{rep:?}");
+        assert_eq!(
+            present(&debug, &rebuilt),
+            [true; 4],
+            "the rebuilt unit went"
         );
         assert_eq!(present(&debug, &stale), [false; 4], "the stale unit stayed");
     }
