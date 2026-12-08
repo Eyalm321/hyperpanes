@@ -1345,6 +1345,33 @@ mod tests {
         }
     }
 
+    /// A per-target cap half a unit under the target's measured size, so the sweep frees exactly its
+    /// first prunable unit whatever the filesystem's block size (T13890: a small file takes 4 KiB on
+    /// ext4 and next to nothing inline on btrfs, so a fixed byte cap passes on one and not the
+    /// other). A unit is measured by its smallest rlib; freeing a stale incremental session (a block
+    /// or two) does not reach the cap.
+    fn cap_one(t: &Path) -> SweepAges {
+        let rlibs = std::fs::read_dir(t.join("debug").join("deps")).unwrap();
+        let unit = rlibs
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".rlib"))
+            .map(|e| measure(&[e.path()], &mut HashSet::new()))
+            .min()
+            .expect("a unit");
+        capped(measure(&[t.to_path_buf()], &mut HashSet::new()) - unit / 2)
+    }
+
+    /// The measured on-disk bytes of the unit `key` that `unit()` made.
+    fn unit_size(debug: &Path, key: &str) -> u64 {
+        let paths = [
+            debug.join("deps").join(format!("lib{key}.rlib")),
+            debug.join("deps").join(format!("{key}.d")),
+            debug.join("build").join(key),
+            debug.join(".fingerprint").join(key),
+        ];
+        measure(&paths, &mut HashSet::new())
+    }
+
     /// `n` units, unit i used `(n - i)` days ago (unit 0 the oldest, `n` days), in a fresh target.
     fn five_units(tag: &str, now: SystemTime) -> (PathBuf, PathBuf, Vec<String>) {
         let root = scratch(tag);
@@ -1411,7 +1438,7 @@ mod tests {
         let read = unit(&debug, "myapp", 1, now - 10 * DAY);
         stamp_times(&debug, now - DAY / 4, now - 10 * DAY);
         let newer = unit(&debug, "myapp", 2, now - 5 * DAY);
-        let rep = sweep(&root, None, now, capped(150 * 1024), false);
+        let rep = sweep(&root, None, now, cap_one(&t), false);
         assert_eq!(rep.pruned.len(), 1, "{rep:?}");
         assert_eq!(rep.pruned[0].units, 1, "{rep:?}");
         assert_eq!(
@@ -1445,7 +1472,7 @@ mod tests {
         )
         .unwrap();
         stamp(&app_fp, now - DAY);
-        let rep = sweep(&root, None, now, capped(150 * 1024), false);
+        let rep = sweep(&root, None, now, cap_one(&t), false);
         assert_eq!(rep.pruned.len(), 1, "{rep:?}");
         assert_eq!(
             present(&debug, &stale),
@@ -1471,7 +1498,7 @@ mod tests {
         spoil(&debug, &odd, &debug.join(".fingerprint").join(&odd));
         stamp(&debug.join(".fingerprint").join(&odd), now - 10 * DAY);
         let stale = unit(&debug, "old", 2, now - 5 * DAY);
-        let rep = sweep(&root, None, now, capped(150 * 1024), false);
+        let rep = sweep(&root, None, now, cap_one(&t), false);
         assert_eq!(rep.pruned.len(), 1, "{rep:?}");
         assert_eq!(
             present(&debug, &stale),
@@ -1530,7 +1557,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let r = root.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(sweep(&r, None, now, capped(150 * 1024), false));
+            let _ = tx.send(sweep(&r, None, now, cap_one(&t), false));
         });
         let rep = rx
             .recv_timeout(Duration::from_secs(20))
@@ -1539,6 +1566,25 @@ mod tests {
         assert_eq!(rep.pruned.len(), 1, "{rep:?}");
         assert_eq!(present(&debug, &stale), [false; 4], "the stale unit stayed");
         assert!(fifo.exists(), "the fresh unit with the FIFO went");
+    }
+
+    #[test]
+    fn a_fingerprint_file_is_read_as_cargo_writes_it_little_endian() {
+        // T13890 (reviewer M6): cargo writes a unit's fingerprint u64 as the hex of its little-endian
+        // bytes, and the `deps` of a dependent carry the same u64 as a decimal number. Spelled out
+        // here, not through swap_bytes, so a reader that drops or doubles the swap fails.
+        let root = scratch("fp-order");
+        let fp = root.join(".fingerprint");
+        let key = "dep-00000000000000aa";
+        std::fs::create_dir_all(fp.join(key)).unwrap();
+        std::fs::write(fp.join(key).join("lib-dep"), "f5849ecfd03e39d6").unwrap();
+        let (by_fp, _) = fingerprint_graph(&fp);
+        assert_eq!(
+            by_fp.get(&0xd639_3ed0_cf9e_84f5).map(String::as_str),
+            Some("00000000000000aa"),
+            "{by_fp:?}"
+        );
+        assert_eq!(by_fp.len(), 1, "{by_fp:?}");
     }
 
     #[test]
@@ -1565,7 +1611,7 @@ mod tests {
         .unwrap();
         stamp(&fp, now - DAY / 2);
         let stale = unit(&debug, "old", 2, now - 5 * DAY);
-        let rep = sweep(&root, None, now, capped(150 * 1024), false);
+        let rep = sweep(&root, None, now, cap_one(&t), false);
         assert_eq!(rep.pruned.len(), 1, "{rep:?}");
         assert!(bin.exists(), "the test binary built half a day ago went");
         assert_eq!(present(&debug, &stale), [false; 4], "the stale unit stayed");
@@ -1583,7 +1629,7 @@ mod tests {
         std::fs::write(fp.join("invoked.timestamp"), b"").unwrap();
         stamp_times(&fp.join("invoked.timestamp"), now - DAY / 4, now - DAY / 4);
         let stale = unit(&debug, "myapp", 2, now - 5 * DAY);
-        let rep = sweep(&root, None, now, capped(150 * 1024), false);
+        let rep = sweep(&root, None, now, cap_one(&t), false);
         assert_eq!(rep.pruned.len(), 1, "{rep:?}");
         assert_eq!(
             present(&debug, &rebuilt),
@@ -1820,8 +1866,11 @@ mod tests {
         let now = SystemTime::now();
         let (root, [a, b], [a9, a5, b8, b4]) = two_targets("budget-lru", now);
         let total = measure(&[root.join("a"), root.join("b")], &mut HashSet::new());
-        // Two units of about 100 KiB must go: the oldest of each target, not both of the older target.
-        let rep = sweep(&root, None, now, budget_only(total - 150 * 1024), false);
+        // Two units must go: the oldest of each target, not both of the older target. The budget is
+        // set from the measured unit size, not a byte count that holds on one filesystem only.
+        let u = unit_size(&a, &a9);
+        let limit = total - u - u / 2;
+        let rep = sweep(&root, None, now, budget_only(limit), false);
         let budget = rep.budget.as_ref().expect("over budget");
         assert!(!budget.still_over, "{budget:?}");
         assert_eq!(budget.per_target.len(), 2, "{budget:?}");
@@ -1831,7 +1880,7 @@ mod tests {
         assert_eq!(present(&a, &a5), [true; 4]);
         assert_eq!(present(&b, &b4), [true; 4]);
         let after: u64 = rep.sizes.iter().map(|s| s.after).sum();
-        assert!(after <= total - 150 * 1024, "{rep:?}");
+        assert!(after <= limit, "{rep:?}");
     }
 
     #[test]
@@ -1868,7 +1917,8 @@ mod tests {
         let total = measure(&[root.join("a"), root.join("b")], &mut HashSet::new());
         let held = File::open(b.join(".cargo-lock")).unwrap();
         held.lock().unwrap();
-        let rep = sweep(&root, None, now, budget_only(total - 150 * 1024), false);
+        let u = unit_size(&a, &a9);
+        let rep = sweep(&root, None, now, budget_only(total - u - u / 2), false);
         assert_eq!(rep.busy.len(), 1, "{rep:?}");
         // b's bytes count, so both of a's units go, and b's stay.
         assert_eq!(present(&a, &a9), [false; 4]);
