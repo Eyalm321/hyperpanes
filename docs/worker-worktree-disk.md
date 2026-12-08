@@ -297,7 +297,9 @@ dependency compiled once weeks ago and linked into every build since stays in us
 set of files with one cargo hash (`deps/headless-<h>` and `.fingerprint/hyperpanes-core-<h>` are one
 test-binary unit). Where the graph does not resolve, the sweep keeps: a unit with no parseable
 fingerprint json counts as used now, and a dependency fingerprint no unit holds passes its
-dependent's last use to every unit of that crate name.
+dependent's last use to every unit of that crate name. Such a unit never ages by the unit rules
+(for example deps left behind after their `.fingerprint` dir went): only the whole-target idle
+rule frees it, so a target that keeps being built can carry them until it goes idle.
 
 Not the atime: one bulk read of a whole target (a `grep -r`, a backup) gives every file the same
 fresh atime and kept every unit "used". On 2026-12-06 00:08:47-00:08:50 EST every file of the core,
