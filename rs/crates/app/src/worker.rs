@@ -555,10 +555,10 @@ fn sweep_shared_targets(dry_run: bool, log: &dyn Fn(String)) {
         ));
     }
     for p in rep.pruned.iter() {
-        let name = p
-            .target
-            .file_name()
-            .map_or_else(|| p.target.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let name = p.target.file_name().map_or_else(
+            || p.target.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
         let secs = p.min_idle.as_secs();
         let idle = match secs {
             s if s > 0 && s % 86400 == 0 => format!("{}d", s / 86400),
@@ -581,6 +581,57 @@ fn sweep_shared_targets(dry_run: bool, log: &dyn Fn(String)) {
                 "shared-targets: {name}: still over cap {} at {}: the rest was used within {idle}",
                 fmt_bytes(p.cap),
                 fmt_bytes(p.after)
+            ));
+        }
+    }
+    let name_of = |t: &std::path::Path| {
+        t.file_name().map_or_else(
+            || t.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+    };
+    let days = |d: std::time::Duration| match d.as_secs() {
+        s if s > 0 && s % 86400 == 0 => format!("{}d", s / 86400),
+        s if s > 0 && s % 3600 == 0 => format!("{}h", s / 3600),
+        s => format!("{s}s"),
+    };
+    for u in rep.idle_units.iter() {
+        log(format!(
+            "shared-targets: {}: {} {} in {} units unused >{}",
+            name_of(&u.target),
+            if dry_run { "would prune" } else { "pruned" },
+            fmt_bytes(u.freed),
+            u.units,
+            days(u.idle)
+        ));
+    }
+    if let Some(b) = rep.budget.as_ref() {
+        for (t, n, bytes) in b.per_target.iter() {
+            log(format!(
+                "shared-targets: {}: {} {} in {n} units, least recently used across the targets (all {} > budget {})",
+                name_of(t),
+                if dry_run { "would prune" } else { "pruned" },
+                fmt_bytes(*bytes),
+                fmt_bytes(b.before),
+                fmt_bytes(b.budget)
+            ));
+        }
+        if b.still_over {
+            log(format!(
+                "shared-targets: all targets still over budget {} at {}: the rest was used within {} or is being built",
+                fmt_bytes(b.budget),
+                fmt_bytes(b.after),
+                days(b.min_idle)
+            ));
+        }
+    }
+    if rep.sizes.iter().any(|s| s.after != s.before) {
+        for s in rep.sizes.iter() {
+            log(format!(
+                "shared-targets: {}: {} -> {}",
+                name_of(&s.target),
+                fmt_bytes(s.before),
+                fmt_bytes(s.after)
             ));
         }
     }
