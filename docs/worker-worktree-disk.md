@@ -268,25 +268,47 @@ The root stays bounded with no daemon. The runner at each start, and `hyperpanes
 |---|---|
 | an `incremental/<crate>-<hash>/` session | untouched for 3 days |
 | a whole target | its profiles and `.fingerprint` untouched for 30 days |
-| a unit (`<name>-<16 hex>`: its `deps/`, `build/` and `.fingerprint/` entries) of a target over its size cap | unused for the min-idle window (default 2 days), least recently used first, until the target fits the cap; units used within the window are never removed, and the log says the target is still over |
+| a unit (`<name>-<16 hex>`: its `deps/`, `build/` and `.fingerprint/` entries) | unused for 7 days (the unit idle age), whatever the target's size |
+| a unit of a target over its size cap | unused for the min-idle window (default 2 days), least recently used first, until the target fits the cap; units used within the window are never removed, and the log says the target is still over |
+| a unit, when all targets together are over the total budget | unused for the min-idle window, least recently used first **across the targets**, until they fit the budget (after each target's own rules); a target cargo is building in counts toward the total but is not pruned |
 | a target cargo is building in (a held `<profile>/.cargo-lock`) | never, it is skipped |
 | a dir that is no cargo target (no `CACHEDIR.TAG` with cargo's signature, or no `debug/`/`release/`) | never, it is left alone and named in the log |
 
 Cargo never deletes old artifact variants (every branch, version or feature change adds a new
-`-<hash>` unit), so age alone does not bound a target that is built in daily. Two knobs bound it by
-size:
+`-<hash>` unit), so age alone does not bound a target that is built in daily. These knobs bound the
+units by age and by size:
 
+- `HYPERPANES_SHARED_TARGET_UNIT_IDLE`: a unit unused this long goes whatever the target's size, as
+  `7d`, `168h` or plain seconds. Default **7d**; `0` turns it off. It never goes below the min-idle
+  window.
 - `HYPERPANES_SHARED_TARGET_MAX`: per-target cap, bytes or `K/M/G/T` (binary units, optional
-  `B`/`iB`). Default **40G**; `0` turns size pruning off.
-- `HYPERPANES_SHARED_TARGET_MIN_IDLE`: how long a unit must be unused before the cap may remove it,
-  as `48h`, `2d`, `90m`, `30s` or plain seconds. Default **2d**.
+  `B`/`iB`). Default **40G**; `0` turns the per-target cap off.
+- `HYPERPANES_SHARED_TARGETS_MAX`: the budget of all targets together, same units. Default **80G**;
+  `0` turns it off. With three targets the per-target cap alone allows 120G (T13733).
+- `HYPERPANES_SHARED_TARGET_MIN_IDLE`: how long a unit must be unused before the cap or the budget
+  may remove it, as `48h`, `2d`, `90m`, `30s` or plain seconds. Default **2d**.
 
-A unit's last use is the newest atime (or mtime, when the atime is older or unavailable) of its
-files. With the usual `relatime` mount option the atime lags by at most a day, well inside the 2-day
-window. On a `noatime` mount the atime never moves, so the order falls back to least recently
-*built*: often-linked dependencies built long ago go first and are rebuilt on the next build. Sizes are on-disk usage with a hardlinked file counted once, and symlinks are never followed.
+A unit's last use is the latest of when cargo last built it (the newest mtime of its files,
+which cargo rewrites when it recompiles the unit: its `.fingerprint` dep-info and
+`invoked.timestamp`, its `deps` outputs) and the last use of every unit built against it.
+Cargo's own record gives that graph: each `.fingerprint/<pkg>-<hash>/<kind>-<name>.json` lists the
+fingerprints its unit was built against, and each unit's `<kind>-<name>` file holds its own. So a
+dependency compiled once weeks ago and linked into every build since stays in use. A unit is the
+set of files with one cargo hash (`deps/headless-<h>` and `.fingerprint/hyperpanes-core-<h>` are one
+test-binary unit). Where the graph does not resolve, the sweep keeps: a unit with no parseable
+fingerprint json counts as used now, and a dependency fingerprint no unit holds passes its
+dependent's last use to every unit of that crate name. Such a unit never ages by the unit rules
+(for example deps left behind after their `.fingerprint` dir went): only the whole-target idle
+rule frees it, so a target that keeps being built can carry them until it goes idle.
+
+Not the atime: one bulk read of a whole target (a `grep -r`, a backup) gives every file the same
+fresh atime and kept every unit "used". On 2026-12-06 00:08:47-00:08:50 EST every file of the core,
+app and a third shared target was read at once (reader not found, likely a recursive grep, T13733).
+Plain mtime alone would count nearly every dependency as unused and force a full rebuild of each
+target every week. Sizes are on-disk usage with a hardlinked file counted once, and symlinks are never followed.
 A pruned target logs one line, e.g. `app: pruned 45.6 GiB in 812 units unused >2d (111.4 GiB > cap
-40.0 GiB), now 65.8 GiB`. An invalid value logs a warning and uses the defaults.
+40.0 GiB), now 65.8 GiB`; the unit idle age and the budget log one line per target each, and then
+every target's size before and after. An invalid value logs a warning and uses the defaults.
 
 A root that is not absolute, a filesystem root, the home dir or an ancestor of it is refused
 outright: one log line and no sweep. A wrong `$HYPERPANES_SHARED_TARGETS` (say `~` or `~/.cache`)

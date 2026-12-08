@@ -21,6 +21,12 @@
 //!   `.fingerprint/<name>-<hash>/`. Cargo never deletes old variants itself, so a target used
 //!   daily would otherwise grow without bound. A unit used within the window is never removed,
 //!   even if the target stays over the cap (that is logged).
+//! - T13733: a unit unused for [`UNIT_IDLE_MAX_AGE`] (`$HYPERPANES_SHARED_TARGET_UNIT_IDLE`, `0` = off) is
+//!   removed whatever the target's size, so a small target does not keep old variants forever.
+//! - T13733: all targets together are held to [`TOTAL_MAX_BYTES`] (`$HYPERPANES_SHARED_TARGETS_MAX`, `0` =
+//!   off): over it, units are removed least recently used first ACROSS the targets, after each target's own
+//!   rules. A target cargo is building in counts toward the total but is not pruned.
+//! - Neither ever removes a unit used within [`TARGET_MIN_IDLE`].
 //! - A target cargo is building in (a held `<profile>/.cargo-lock` flock) is never touched.
 //! - Only a cargo target is touched at all: a dir holding cargo's `CACHEDIR.TAG` signature and a
 //!   `debug/` or `release/` profile. Anything else under the root is left alone and reported.
@@ -58,6 +64,18 @@ pub const TARGET_MAX_BYTES: u64 = 40 * (1 << 30);
 /// A unit must be unused this long before the size cap may prune it.
 pub const TARGET_MIN_IDLE: Duration = Duration::from_secs(2 * 24 * 3600);
 
+/// T13733: a unit unused this long is removed whatever its target's size.
+pub const UNIT_IDLE_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// T13733: the size budget of all shared targets together.
+pub const TOTAL_MAX_BYTES: u64 = 80 * (1 << 30);
+
+/// Env var overriding [`UNIT_IDLE_MAX_AGE`] (`7d`, `168h`, seconds; `0` = off).
+pub const UNIT_IDLE_ENV: &str = "HYPERPANES_SHARED_TARGET_UNIT_IDLE";
+
+/// Env var overriding [`TOTAL_MAX_BYTES`] (`80G`; `0` = off).
+pub const TOTAL_MAX_ENV: &str = "HYPERPANES_SHARED_TARGETS_MAX";
+
 /// Env var overriding [`TARGET_MAX_BYTES`] (bytes or K/M/G/T binary units; `0` = off).
 pub const MAX_ENV: &str = "HYPERPANES_SHARED_TARGET_MAX";
 
@@ -86,6 +104,12 @@ pub struct SharedSweep {
     pub idle_targets: Vec<(PathBuf, u64)>,
     /// Targets pruned (or, dry, to be pruned) to fit the size cap, or still over it.
     pub pruned: Vec<PrunedTarget>,
+    /// T13733: per target, the units unused past the unit idle age (removed whatever the size).
+    pub idle_units: Vec<IdleUnits>,
+    /// T13733: the pruning of all targets together to the total budget, when they were over it.
+    pub budget: Option<BudgetPrune>,
+    /// T13733: every swept target's size at the start, and after (estimated in a dry run).
+    pub sizes: Vec<TargetSize>,
     /// Targets skipped because cargo is building in them.
     pub busy: Vec<PathBuf>,
     /// Dirs under the root that are no cargo target (no `CACHEDIR.TAG` signature, or no profile):
@@ -113,6 +137,39 @@ pub struct PrunedTarget {
     pub still_over: bool,
 }
 
+/// T13733: the units of one target unused past the unit idle age.
+#[derive(Debug, PartialEq, Eq)]
+pub struct IdleUnits {
+    pub target: PathBuf,
+    /// Units removed (or, dry, to be removed), and their bytes.
+    pub units: usize,
+    pub freed: u64,
+    /// The idle age applied: the larger of the unit idle age and the min idle floor.
+    pub idle: Duration,
+}
+
+/// T13733: the pruning of all targets together to the total budget.
+#[derive(Debug, PartialEq, Eq)]
+pub struct BudgetPrune {
+    pub budget: u64,
+    /// All targets' size before this step (after each target's own rules), and after.
+    pub before: u64,
+    pub after: u64,
+    /// Per target the units removed (or, dry, to be removed) and their bytes; only targets with some.
+    pub per_target: Vec<(PathBuf, usize, u64)>,
+    pub min_idle: Duration,
+    /// Still over the budget: the rest was used within `min_idle`, or sits in a busy target.
+    pub still_over: bool,
+}
+
+/// T13733: one swept target's size at the start of the sweep, and after it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TargetSize {
+    pub target: PathBuf,
+    pub before: u64,
+    pub after: u64,
+}
+
 impl SharedSweep {
     /// Bytes removed (or, dry, removable).
     pub fn freed(&self) -> u64 {
@@ -122,6 +179,11 @@ impl SharedSweep {
             .map(|(_, n)| *n)
             .sum::<u64>()
             + self.pruned.iter().map(|p| p.freed).sum::<u64>()
+            + self.idle_units.iter().map(|p| p.freed).sum::<u64>()
+            + self
+                .budget
+                .as_ref()
+                .map_or(0, |b| b.per_target.iter().map(|(_, _, n)| *n).sum::<u64>())
     }
 }
 
@@ -134,6 +196,10 @@ pub struct SweepAges {
     pub max_bytes: u64,
     /// Minimum unused time before the size cap may prune a unit.
     pub min_idle: Duration,
+    /// T13733: a unit unused this long goes whatever the size; zero = off.
+    pub unit_idle: Duration,
+    /// T13733: the budget of all targets together in bytes; `0` = off.
+    pub total_bytes: u64,
 }
 
 impl Default for SweepAges {
@@ -143,6 +209,8 @@ impl Default for SweepAges {
             idle_target: TARGET_IDLE_MAX_AGE,
             max_bytes: TARGET_MAX_BYTES,
             min_idle: TARGET_MIN_IDLE,
+            unit_idle: UNIT_IDLE_MAX_AGE,
+            total_bytes: TOTAL_MAX_BYTES,
         }
     }
 }
@@ -178,6 +246,13 @@ impl SweepAges {
         }
         if let Some(v) = get(MIN_IDLE_ENV).filter(|v| !v.trim().is_empty()) {
             a.min_idle = parse_idle(&v).map_err(|e| format!("{MIN_IDLE_ENV}: {e}"))?;
+        }
+        if let Some(v) = get(UNIT_IDLE_ENV).filter(|v| !v.trim().is_empty()) {
+            a.unit_idle = parse_idle(&v).map_err(|e| format!("{UNIT_IDLE_ENV}: {e}"))?;
+        }
+        if let Some(v) = get(TOTAL_MAX_ENV).filter(|v| !v.trim().is_empty()) {
+            a.total_bytes = crate::worktree_store::parse_size(&v)
+                .map_err(|e| format!("{TOTAL_MAX_ENV}: {e}"))?;
         }
         Ok(a)
     }
@@ -366,14 +441,22 @@ fn sweep_with(
         rep.refused = Some(why);
         return rep;
     }
+    // T13733: each swept target's lock is held to the end, through the budget step across the targets.
+    let mut holds: Vec<Held> = Vec::new();
+    // The units left after each target's own rules, for the budget step: (index into rep.sizes, unit).
+    let mut pool: Vec<(usize, Unit)> = Vec::new();
+    // Bytes of the targets the budget step may not prune (cargo is building in them).
+    let mut busy_bytes = 0u64;
     for target in subdirs(root) {
         if !is_cargo_target(&target) {
             rep.not_targets.push(target);
             continue;
         }
         let profiles = profile_dirs(&target);
-        // Held until this target is done: dropped at the end of the loop body.
         let Some(held) = lock_target(&profiles, dry_run) else {
+            if ages.total_bytes > 0 {
+                busy_bytes += measure(std::slice::from_ref(&target), &mut HashSet::new());
+            }
             rep.busy.push(target);
             continue;
         };
@@ -388,6 +471,8 @@ fn sweep_with(
             }
             continue;
         }
+        let start = measure(std::slice::from_ref(&target), &mut HashSet::new());
+        let mut gone = 0u64;
         for profile in &profiles {
             // Only a real dir: a symlinked `incremental` would lead the removals out of the target.
             let incremental = profile.join("incremental");
@@ -399,17 +484,150 @@ fn sweep_with(
                     let size = slot_usage(&session);
                     if dry_run || remove(&session) {
                         rep.incremental.push((session, size));
+                        gone += size;
                     }
                 }
             }
         }
-        if let Some(p) = prune_to_cap(&target, &profiles, now, ages, dry_run) {
+        let mut units =
+            if ages.unit_idle > Duration::ZERO || ages.max_bytes > 0 || ages.total_bytes > 0 {
+                let mut u = collect_units(&profiles, now);
+                u.sort_by_key(|u| u.last_use);
+                u
+            } else {
+                Vec::new()
+            };
+        if ages.unit_idle > Duration::ZERO {
+            let idle = ages.unit_idle.max(ages.min_idle);
+            let (n, freed) = remove_units(&mut units, dry_run, |u, _| {
+                older_than(Some(u.last_use), now, idle)
+            });
+            if n > 0 {
+                gone += freed;
+                rep.idle_units.push(IdleUnits {
+                    target: target.clone(),
+                    units: n,
+                    freed,
+                    idle,
+                });
+            }
+        }
+        // The size the cap sees: measured after real removals, estimated in a dry run.
+        let current = if dry_run {
+            start.saturating_sub(gone)
+        } else {
+            measure(std::slice::from_ref(&target), &mut HashSet::new())
+        };
+        if let Some(p) = prune_to_cap(&target, &mut units, current, now, ages, dry_run) {
+            gone += p.freed;
             rep.pruned.push(p);
         }
-        #[cfg(not(windows))]
-        drop(held);
+        let index = rep.sizes.len();
+        rep.sizes.push(TargetSize {
+            target: target.clone(),
+            before: start,
+            after: start.saturating_sub(gone),
+        });
+        pool.extend(units.into_iter().map(|u| (index, u)));
+        holds.push(held);
     }
+    if ages.total_bytes > 0 {
+        prune_to_budget(&mut rep, pool, busy_bytes, now, ages, dry_run);
+    }
+    if !dry_run {
+        for s in rep.sizes.iter_mut() {
+            s.after = measure(std::slice::from_ref(&s.target), &mut HashSet::new());
+        }
+    }
+    drop(holds);
     rep
+}
+
+/// Removes (or, dry, plans) the units `pick` selects, walking `units` in order (least recently used
+/// first) while `pick(unit, removed so far)` holds; the removed ones leave `units`. Returns (count, bytes).
+fn remove_units(
+    units: &mut Vec<Unit>,
+    dry_run: bool,
+    mut pick: impl FnMut(&Unit, u64) -> bool,
+) -> (usize, u64) {
+    let (mut n, mut freed) = (0usize, 0u64);
+    let mut kept = Vec::with_capacity(units.len());
+    let mut stop = false;
+    for u in units.drain(..) {
+        if stop || !pick(&u, freed) {
+            stop = true;
+            kept.push(u);
+            continue;
+        }
+        let mut ok = true;
+        if !dry_run {
+            for p in &u.paths {
+                ok &= remove_entry(p);
+            }
+        }
+        if ok {
+            n += 1;
+            freed += u.bytes;
+        } else {
+            kept.push(u);
+        }
+    }
+    *units = kept;
+    (n, freed)
+}
+
+/// T13733: holds all swept targets together to `ages.total_bytes`, removing units least recently used
+/// first across the targets, never one used within `ages.min_idle`. `busy_bytes` (targets cargo is
+/// building in) count toward the total but are not pruned.
+fn prune_to_budget(
+    rep: &mut SharedSweep,
+    mut pool: Vec<(usize, Unit)>,
+    busy_bytes: u64,
+    now: SystemTime,
+    ages: SweepAges,
+    dry_run: bool,
+) {
+    let before = rep.sizes.iter().map(|s| s.after).sum::<u64>() + busy_bytes;
+    if before <= ages.total_bytes {
+        return;
+    }
+    pool.sort_by_key(|(_, u)| u.last_use);
+    let mut total = before;
+    let mut per: HashMap<usize, (usize, u64)> = HashMap::new();
+    for (i, u) in &pool {
+        if total <= ages.total_bytes || !older_than(Some(u.last_use), now, ages.min_idle) {
+            break;
+        }
+        let mut ok = true;
+        if !dry_run {
+            for p in &u.paths {
+                ok &= remove_entry(p);
+            }
+        }
+        if ok {
+            let e = per.entry(*i).or_default();
+            e.0 += 1;
+            e.1 += u.bytes;
+            total = total.saturating_sub(u.bytes);
+        }
+    }
+    let mut per_target: Vec<(PathBuf, usize, u64)> = Vec::new();
+    let mut indices: Vec<usize> = per.keys().copied().collect();
+    indices.sort_unstable();
+    for i in indices {
+        let (n, b) = per[&i];
+        let s = &mut rep.sizes[i];
+        s.after = s.after.saturating_sub(b);
+        per_target.push((s.target.clone(), n, b));
+    }
+    rep.budget = Some(BudgetPrune {
+        budget: ages.total_bytes,
+        before,
+        after: total,
+        per_target,
+        min_idle: ages.min_idle,
+        still_over: total > ages.total_bytes,
+    });
 }
 
 /// Splits `s` into (`name`, `hash`) when it ends in `-<16 hex>` optionally followed by `.ext`.
@@ -472,8 +690,12 @@ fn measure(paths: &[PathBuf], seen: &mut HashSet<(u64, u64)>) -> u64 {
     total
 }
 
-/// Newest use of `paths`: per file `max(atime, mtime)` (so an atime older than the mtime, or an
-/// unavailable one, falls back to the mtime); per dir its mtime only (reading a dir moves its atime).
+/// Last use of a unit: the newest mtime under `paths`, i.e. the last time cargo built it (its
+/// `.fingerprint` dep-info and `invoked.timestamp`, its `deps` outputs). Not atime: one bulk read
+/// of a whole target (a `grep -r`, a backup) gives every file the same fresh atime, which kept every
+/// unit "used" (T13733: all of core, app and a third target read at 2026-12-06 00:08, reader unknown), and
+/// relatime moves it at most once a day anyway. A dependency compiled long ago but still linked
+/// gets its dependents' use through [`propagate_use`].
 fn newest_use(paths: &[PathBuf]) -> Option<SystemTime> {
     let mut best: Option<SystemTime> = None;
     let mut stack: Vec<PathBuf> = paths.to_vec();
@@ -481,16 +703,7 @@ fn newest_use(paths: &[PathBuf]) -> Option<SystemTime> {
         let Ok(md) = std::fs::symlink_metadata(&p) else {
             continue;
         };
-        let m = md.modified().ok();
-        let t = if md.is_dir() {
-            m
-        } else {
-            match (m, md.accessed().ok()) {
-                (Some(m), Some(a)) => Some(m.max(a)),
-                (m, a) => m.or(a),
-            }
-        };
-        best = best.max(t);
+        best = best.max(md.modified().ok());
         if md.is_dir() {
             if let Ok(rd) = std::fs::read_dir(&p) {
                 stack.extend(rd.flatten().map(|e| e.path()));
@@ -500,6 +713,133 @@ fn newest_use(paths: &[PathBuf]) -> Option<SystemTime> {
     best
 }
 
+/// Cargo's dependency graph of a profile, from its `.fingerprint` dir, keyed by unit hash: per
+/// unit, the (crate name, fingerprint) of each unit it was built against (`deps` of its
+/// `<kind>-<name>.json`; an unreadable fingerprint is 0, which no unit holds), and per fingerprint
+/// the unit that holds it (its `<kind>-<name>` file: 16 hex digits, the u64's bytes in
+/// little-endian order). A unit is in the second map only when one of its jsons parsed with a
+/// `deps` list.
+type Graph = (HashMap<u64, String>, HashMap<String, Vec<(String, u64)>>);
+
+/// Most bytes read from one fingerprint file; cargo's are a few KiB.
+const FINGERPRINT_MAX_BYTES: u64 = 1 << 20;
+
+/// The text of a fingerprint file, read only when the dir entry itself is a regular file (never
+/// through a symlink, never a FIFO or device, which could block forever while the sweep holds the
+/// targets' cargo locks) and only up to [`FINGERPRINT_MAX_BYTES`]. `None` for anything else.
+fn read_small(e: &std::fs::DirEntry) -> Option<String> {
+    use std::io::Read;
+    if !e.file_type().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    File::open(e.path())
+        .ok()?
+        .take(FINGERPRINT_MAX_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn fingerprint_graph(fp_dir: &Path) -> Graph {
+    let mut by_fp: HashMap<u64, String> = HashMap::new();
+    let mut deps_of: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+    for e in std::fs::read_dir(fp_dir).into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(key) = split_key(&name).map(|(_, h)| h.to_owned()) else {
+            continue;
+        };
+        if !is_dir(&e.path()) {
+            continue;
+        }
+        for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
+            let fname = f.file_name().to_string_lossy().into_owned();
+            if fname.ends_with(".json") {
+                let Some(text) = read_small(&f) else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    continue;
+                };
+                let Some(deps) = v.get("deps").and_then(|d| d.as_array()) else {
+                    continue;
+                };
+                let edges = deps.iter().filter_map(|d| {
+                    let d = d.as_array()?;
+                    let name = d.get(1)?.as_str()?.replace('-', "_");
+                    Some((name, d.get(3).and_then(|f| f.as_u64()).unwrap_or(0)))
+                });
+                deps_of.entry(key.clone()).or_default().extend(edges);
+            } else if !fname.starts_with("dep-") && fname != "invoked.timestamp" {
+                let Some(text) = read_small(&f) else {
+                    continue;
+                };
+                let hex = text.trim();
+                if hex.len() == 16 {
+                    if let Ok(n) = u64::from_str_radix(hex, 16) {
+                        by_fp.insert(n.swap_bytes(), key.clone());
+                    }
+                }
+            }
+        }
+    }
+    (by_fp, deps_of)
+}
+
+/// A unit is in use as long as anything built against it is: its last use becomes the latest of
+/// its own build and every dependent's last use, through cargo's dependency graph. A dependency
+/// cargo compiled once weeks ago and links into every build since then never reads as unused.
+///
+/// Where the graph does not resolve it fails toward keeping: a unit with no fingerprint json that
+/// parses (or no fingerprint dir) counts as used `now`, and a dependency whose fingerprint no unit
+/// holds passes its dependent's last use to every unit of that crate name. `last` and `names` are
+/// keyed by unit hash; `names` holds the names each unit's files carry.
+fn propagate_use(
+    fp_dir: &Path,
+    last: &mut HashMap<String, SystemTime>,
+    names: &HashMap<String, HashSet<String>>,
+    now: SystemTime,
+) {
+    let (by_fp, deps_of) = fingerprint_graph(fp_dir);
+    for (k, t) in last.iter_mut() {
+        if !deps_of.contains_key(k) {
+            *t = now;
+        }
+    }
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (h, ns) in names {
+        for n in ns {
+            by_name.entry(n.as_str()).or_default().push(h.as_str());
+        }
+    }
+    // Max-propagation over a DAG settles within its depth; the bound only guards a malformed graph.
+    for _ in 0..=deps_of.len() {
+        let mut changed = false;
+        for (k, deps) in &deps_of {
+            let Some(&t) = last.get(k) else {
+                continue;
+            };
+            for (name, fp) in deps {
+                let held: Vec<&str> = match by_fp.get(fp) {
+                    Some(d) => vec![d.as_str()],
+                    None => by_name.get(name.as_str()).cloned().unwrap_or_default(),
+                };
+                for d in held {
+                    if let Some(slot) = last.get_mut(d) {
+                        if *slot < t {
+                            *slot = t;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 struct Unit {
     paths: Vec<PathBuf>,
     last_use: SystemTime,
@@ -507,10 +847,14 @@ struct Unit {
 }
 
 /// Every unit of a target (see the module docs), across its profile dirs.
-fn collect_units(profiles: &[PathBuf]) -> Vec<Unit> {
+fn collect_units(profiles: &[PathBuf], now: SystemTime) -> Vec<Unit> {
     let mut out = Vec::new();
     for profile in profiles {
+        // Grouped by cargo's per-build hash, not name-hash: a test or bin target's files carry the
+        // target's name (`deps/headless-<h>`) but its fingerprint dir the package's
+        // (`.fingerprint/hyperpanes-core-<h>`); the hash ties them into one unit.
         let mut units: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut names: HashMap<String, HashSet<String>> = HashMap::new();
         for (sub, is_deps) in [("deps", true), ("build", false), (".fingerprint", false)] {
             let dir = profile.join(sub);
             if !is_dir(&dir) {
@@ -525,13 +869,19 @@ fn collect_units(profiles: &[PathBuf]) -> Vec<Unit> {
                 } else {
                     None
                 };
-                if let Some(k) = key {
-                    units.entry(k).or_default().push(e.path());
+                if let Some((n, h)) = key.as_deref().and_then(|k| k.rsplit_once('-')) {
+                    units.entry(h.to_owned()).or_default().push(e.path());
+                    names.entry(h.to_owned()).or_default().insert(n.to_owned());
                 }
             }
         }
-        for (_, paths) in units {
-            let Some(last_use) = newest_use(&paths) else {
+        let mut last: HashMap<String, SystemTime> = units
+            .iter()
+            .filter_map(|(k, paths)| Some((k.clone(), newest_use(paths)?)))
+            .collect();
+        propagate_use(&profile.join(".fingerprint"), &mut last, &names, now);
+        for (k, paths) in units {
+            let Some(&last_use) = last.get(&k) else {
                 continue;
             };
             let bytes = measure(&paths, &mut HashSet::new());
@@ -554,41 +904,25 @@ fn remove_entry(p: &Path) -> bool {
 }
 
 /// Prunes least-recently-used units of a (locked) target until it fits the size cap, never a unit
-/// used within `ages.min_idle`. `None` when pruning is off or the target is within its cap.
+/// used within `ages.min_idle`. `units` are the target's units, least recently used first; the
+/// removed ones leave it. `before` is the target's size now. `None` when pruning is off or the
+/// target is within its cap.
 fn prune_to_cap(
     target: &Path,
-    profiles: &[PathBuf],
+    units: &mut Vec<Unit>,
+    before: u64,
     now: SystemTime,
     ages: SweepAges,
     dry_run: bool,
 ) -> Option<PrunedTarget> {
-    if ages.max_bytes == 0 {
+    if ages.max_bytes == 0 || before <= ages.max_bytes {
         return None;
     }
-    let before = measure(&[target.to_path_buf()], &mut HashSet::new());
-    if before <= ages.max_bytes {
-        return None;
-    }
-    let mut units = collect_units(profiles);
-    units.sort_by_key(|u| u.last_use);
-    let mut est = before;
-    let (mut n, mut freed) = (0usize, 0u64);
-    for u in &units {
-        if est <= ages.max_bytes || !older_than(Some(u.last_use), now, ages.min_idle) {
-            break;
-        }
-        let mut ok = true;
-        if !dry_run {
-            for p in &u.paths {
-                ok &= remove_entry(p);
-            }
-        }
-        if ok {
-            n += 1;
-            freed += u.bytes;
-            est = est.saturating_sub(u.bytes);
-        }
-    }
+    let (n, freed) = remove_units(units, dry_run, |u, freed| {
+        before.saturating_sub(freed) > ages.max_bytes
+            && older_than(Some(u.last_use), now, ages.min_idle)
+    });
+    let est = before.saturating_sub(freed);
     let after = if dry_run || n == 0 {
         est
     } else {
@@ -959,7 +1293,9 @@ mod tests {
 
     /// One unit `<name>-<hash>` in `debug`: a lib (100 KiB), its .d, a build dir, a fingerprint dir.
     fn unit(debug: &Path, name: &str, n: u32, used: SystemTime) -> String {
-        let key = format!("{name}-{n:0>KEY_LEN$x}");
+        // The hash is per build in cargo; derive it from the name too, so two names never share one.
+        let h = (name.bytes().map(u64::from).sum::<u64>() << 32) | u64::from(n);
+        let key = format!("{name}-{h:0>KEY_LEN$x}");
         let paths = [
             debug.join("deps").join(format!("lib{key}.rlib")),
             debug.join("deps").join(format!("{key}.d")),
@@ -970,6 +1306,15 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, vec![1u8; if i == 0 { 100 * 1024 } else { 16 }]).unwrap();
         }
+        // Cargo's record of what the unit was built against: none here.
+        std::fs::write(
+            debug
+                .join(".fingerprint")
+                .join(&key)
+                .join(format!("lib-{name}.json")),
+            r#"{"rustc":1,"deps":[]}"#,
+        )
+        .unwrap();
         for p in [
             debug.join("deps").join(format!("lib{key}.rlib")),
             debug.join("deps").join(format!("{key}.d")),
@@ -990,11 +1335,41 @@ mod tests {
         ]
     }
 
+    /// The per-target cap alone: the unit idle age and the total budget (T13733) off.
     fn capped(max_bytes: u64) -> SweepAges {
         SweepAges {
             max_bytes,
+            unit_idle: Duration::ZERO,
+            total_bytes: 0,
             ..SweepAges::default()
         }
+    }
+
+    /// A per-target cap half a unit under the target's measured size, so the sweep frees exactly its
+    /// first prunable unit whatever the filesystem's block size (T13890: a small file takes 4 KiB on
+    /// ext4 and next to nothing inline on btrfs, so a fixed byte cap passes on one and not the
+    /// other). A unit is measured by its smallest rlib; freeing a stale incremental session (a block
+    /// or two) does not reach the cap.
+    fn cap_one(t: &Path) -> SweepAges {
+        let rlibs = std::fs::read_dir(t.join("debug").join("deps")).unwrap();
+        let unit = rlibs
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".rlib"))
+            .map(|e| measure(&[e.path()], &mut HashSet::new()))
+            .min()
+            .expect("a unit");
+        capped(measure(&[t.to_path_buf()], &mut HashSet::new()) - unit / 2)
+    }
+
+    /// The measured on-disk bytes of the unit `key` that `unit()` made.
+    fn unit_size(debug: &Path, key: &str) -> u64 {
+        let paths = [
+            debug.join("deps").join(format!("lib{key}.rlib")),
+            debug.join("deps").join(format!("{key}.d")),
+            debug.join("build").join(key),
+            debug.join(".fingerprint").join(key),
+        ];
+        measure(&paths, &mut HashSet::new())
     }
 
     /// `n` units, unit i used `(n - i)` days ago (unit 0 the oldest, `n` days), in a fresh target.
@@ -1052,27 +1427,214 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_read_recently_is_kept_although_built_long_ago() {
-        // Least recently USED, not least recently built: a dependency built 10 days ago but read by
-        // every build has an old mtime and a fresh atime, and must outlive a unit last used 5 days ago.
+    fn a_fresh_atime_alone_does_not_keep_a_unit() {
+        // T13733: last use is cargo's own record (mtime), not atime. A bulk read of the whole target
+        // gave every file a fresh atime; a unit built 10 days ago must still go before one built 5
+        // days ago.
         let now = SystemTime::now();
         let root = scratch("cap-atime");
         let t = target(&root, "app", now - DAY, now - DAY);
         let debug = t.join("debug");
         let read = unit(&debug, "myapp", 1, now - 10 * DAY);
-        stamp_times(
-            &debug.join("deps").join(format!("lib{read}.rlib")),
-            now - DAY / 4,
-            now - 10 * DAY,
-        );
-        let stale = unit(&debug, "myapp", 2, now - 5 * DAY);
-        let rep = sweep(&root, None, now, capped(150 * 1024), false);
+        stamp_times(&debug, now - DAY / 4, now - 10 * DAY);
+        let newer = unit(&debug, "myapp", 2, now - 5 * DAY);
+        let rep = sweep(&root, None, now, cap_one(&t), false);
         assert_eq!(rep.pruned.len(), 1, "{rep:?}");
         assert_eq!(rep.pruned[0].units, 1, "{rep:?}");
         assert_eq!(
             present(&debug, &read),
+            [false; 4],
+            "the long-unbuilt unit stayed"
+        );
+        assert_eq!(present(&debug, &newer), [true; 4], "the newer unit went");
+    }
+
+    #[test]
+    fn a_dependency_of_a_recent_build_is_in_use_although_built_long_ago() {
+        // Cargo compiles a dependency once and links it into every later build without touching it:
+        // its own mtime is old, but a unit built yesterday was built against it (its fingerprint is
+        // in that unit's `deps`), so it is in use. An unrelated unit built 5 days ago goes first.
+        let now = SystemTime::now();
+        let root = scratch("cap-graph");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let dep = unit(&debug, "dep", 1, now - 10 * DAY);
+        let app = unit(&debug, "app", 2, now - DAY);
+        let stale = unit(&debug, "old", 3, now - 5 * DAY);
+        let fp: u64 = 0xd639_3ed0_cf9e_84f5;
+        let dep_fp = debug.join(".fingerprint").join(&dep);
+        std::fs::write(dep_fp.join("lib-dep"), format!("{:016x}", fp.swap_bytes())).unwrap();
+        stamp(&dep_fp, now - 10 * DAY);
+        let app_fp = debug.join(".fingerprint").join(&app);
+        std::fs::write(
+            app_fp.join("lib-app.json"),
+            format!(r#"{{"rustc":1,"deps":[[7,"dep",false,{fp}],[8,"gone",false,99]]}}"#),
+        )
+        .unwrap();
+        stamp(&app_fp, now - DAY);
+        let rep = sweep(&root, None, now, cap_one(&t), false);
+        assert_eq!(rep.pruned.len(), 1, "{rep:?}");
+        assert_eq!(
+            present(&debug, &stale),
+            [false; 4],
+            "the unrelated stale unit stayed"
+        );
+        assert_eq!(
+            present(&debug, &dep),
             [true; 4],
-            "the recently read unit went"
+            "the linked dependency went"
+        );
+        assert_eq!(present(&debug, &app), [true; 4], "the recent unit went");
+    }
+
+    /// A 10-day-old unit `odd` whose graph does not resolve as `spoil` leaves it, beside an
+    /// ordinary 5-day-old unit; the cap must take the ordinary one and keep `odd`.
+    fn unresolved_is_kept(spoil: impl Fn(&Path, &str, &Path)) {
+        let now = SystemTime::now();
+        let root = scratch("cap-unresolved");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let odd = unit(&debug, "odd", 1, now - 10 * DAY);
+        spoil(&debug, &odd, &debug.join(".fingerprint").join(&odd));
+        stamp(&debug.join(".fingerprint").join(&odd), now - 10 * DAY);
+        let stale = unit(&debug, "old", 2, now - 5 * DAY);
+        let rep = sweep(&root, None, now, cap_one(&t), false);
+        assert_eq!(rep.pruned.len(), 1, "{rep:?}");
+        assert_eq!(
+            present(&debug, &stale),
+            [false; 4],
+            "the ordinary stale unit stayed"
+        );
+        assert_eq!(present(&debug, &odd), [true; 4], "the unresolved unit went");
+    }
+
+    #[test]
+    fn a_unit_without_a_fingerprint_json_counts_as_used() {
+        unresolved_is_kept(|_, _, fp| std::fs::remove_file(fp.join("lib-odd.json")).unwrap());
+    }
+
+    #[test]
+    fn a_unit_with_a_garbled_fingerprint_json_counts_as_used() {
+        unresolved_is_kept(|_, _, fp| {
+            std::fs::write(fp.join("lib-odd.json"), "{\"deps\": [[1,").unwrap()
+        });
+    }
+
+    #[test]
+    fn a_dependency_edge_no_unit_holds_keeps_every_unit_of_that_crate() {
+        // A recent unit was built against `odd` at a fingerprint no unit file holds (the 1 in 434):
+        // every `odd` unit takes the dependent's last use.
+        unresolved_is_kept(|debug, _, _| {
+            let app = unit(debug, "app", 3, SystemTime::now() - DAY);
+            let fp = debug.join(".fingerprint").join(&app);
+            std::fs::write(
+                fp.join("lib-app.json"),
+                r#"{"rustc":1,"deps":[[7,"odd",false,12345]]}"#,
+            )
+            .unwrap();
+            stamp(&fp, SystemTime::now() - DAY);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_a_link_to_dev_zero_in_a_fingerprint_dir_does_not_hang_the_sweep() {
+        // T13827: a FIFO named like a fingerprint json would block an open() forever, and a link to
+        // /dev/zero would read without end, both while the sweep holds the targets' cargo locks.
+        let now = SystemTime::now();
+        let root = scratch("cap-fifo");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let odd = unit(&debug, "odd", 1, now - 10 * DAY);
+        let fp = debug.join(".fingerprint").join(&odd);
+        let fifo = fp.join("x.json");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+        std::os::unix::fs::symlink("/dev/zero", fp.join("lib-zero")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", fp.join("lib-zero.json")).unwrap();
+        // No stamp() here: it opens every file under the dir to set its times, and would block on the FIFO.
+        let stale = unit(&debug, "old", 2, now - 5 * DAY);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = root.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(sweep(&r, None, now, cap_one(&t), false));
+        });
+        let rep = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the sweep hung on a FIFO or /dev/zero");
+        // Creating the FIFO and links made `odd` fresh, so the cap takes the other unit.
+        assert_eq!(rep.pruned.len(), 1, "{rep:?}");
+        assert_eq!(present(&debug, &stale), [false; 4], "the stale unit stayed");
+        assert!(fifo.exists(), "the fresh unit with the FIFO went");
+    }
+
+    #[test]
+    fn a_fingerprint_file_is_read_as_cargo_writes_it_little_endian() {
+        // T13890 (reviewer M6): cargo writes a unit's fingerprint u64 as the hex of its little-endian
+        // bytes, and the `deps` of a dependent carry the same u64 as a decimal number. Spelled out
+        // here, not through swap_bytes, so a reader that drops or doubles the swap fails.
+        let root = scratch("fp-order");
+        let fp = root.join(".fingerprint");
+        let key = "dep-00000000000000aa";
+        std::fs::create_dir_all(fp.join(key)).unwrap();
+        std::fs::write(fp.join(key).join("lib-dep"), "f5849ecfd03e39d6").unwrap();
+        let (by_fp, _) = fingerprint_graph(&fp);
+        assert_eq!(
+            by_fp.get(&0xd639_3ed0_cf9e_84f5).map(String::as_str),
+            Some("00000000000000aa"),
+            "{by_fp:?}"
+        );
+        assert_eq!(by_fp.len(), 1, "{by_fp:?}");
+    }
+
+    #[test]
+    fn a_test_binary_and_its_package_fingerprint_are_one_unit() {
+        // `deps/headless-<h>` carries the test target's name, `.fingerprint/hyperpanes-core-<h>` the
+        // package's; the shared hash makes them one unit, built when the fingerprint says.
+        let now = SystemTime::now();
+        let root = scratch("cap-testbin");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let h = "00000000000000aa";
+        let bin = debug.join("deps").join(format!("headless-{h}"));
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, vec![1u8; 100 * 1024]).unwrap();
+        stamp(&bin, now - 10 * DAY);
+        let fp = debug
+            .join(".fingerprint")
+            .join(format!("hyperpanes-core-{h}"));
+        std::fs::create_dir_all(&fp).unwrap();
+        std::fs::write(
+            fp.join("test-integration-test-headless.json"),
+            r#"{"deps":[]}"#,
+        )
+        .unwrap();
+        stamp(&fp, now - DAY / 2);
+        let stale = unit(&debug, "old", 2, now - 5 * DAY);
+        let rep = sweep(&root, None, now, cap_one(&t), false);
+        assert_eq!(rep.pruned.len(), 1, "{rep:?}");
+        assert!(bin.exists(), "the test binary built half a day ago went");
+        assert_eq!(present(&debug, &stale), [false; 4], "the stale unit stayed");
+    }
+
+    #[test]
+    fn a_recent_fingerprint_keeps_a_unit_built_long_ago() {
+        // Cargo rewrites a unit's fingerprint when it recompiles it: the newest mtime in the unit counts.
+        let now = SystemTime::now();
+        let root = scratch("cap-fingerprint");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let rebuilt = unit(&debug, "myapp", 1, now - 10 * DAY);
+        let fp = debug.join(".fingerprint").join(&rebuilt);
+        std::fs::write(fp.join("invoked.timestamp"), b"").unwrap();
+        stamp_times(&fp.join("invoked.timestamp"), now - DAY / 4, now - DAY / 4);
+        let stale = unit(&debug, "myapp", 2, now - 5 * DAY);
+        let rep = sweep(&root, None, now, cap_one(&t), false);
+        assert_eq!(rep.pruned.len(), 1, "{rep:?}");
+        assert_eq!(
+            present(&debug, &rebuilt),
+            [true; 4],
+            "the rebuilt unit went"
         );
         assert_eq!(present(&debug, &stale), [false; 4], "the stale unit stayed");
     }
@@ -1211,6 +1773,189 @@ mod tests {
         );
     }
 
+    /// T13733: only the unit idle age (`idle`) and the min idle floor (`min_idle`) apply.
+    fn idle_only(idle: Duration, min_idle: Duration) -> SweepAges {
+        SweepAges {
+            max_bytes: 0,
+            total_bytes: 0,
+            unit_idle: idle,
+            min_idle,
+            ..SweepAges::default()
+        }
+    }
+
+    /// T13733: only the total budget and the min idle floor apply.
+    fn budget_only(total_bytes: u64) -> SweepAges {
+        SweepAges {
+            max_bytes: 0,
+            unit_idle: Duration::ZERO,
+            total_bytes,
+            ..SweepAges::default()
+        }
+    }
+
+    #[test]
+    fn a_unit_unused_past_the_unit_idle_age_goes_whatever_the_size() {
+        // Units used 10, 9, 8, 7 and 6 days ago; the target is far under any cap.
+        let now = SystemTime::now();
+        let (root, debug, keys) = five_units("idle-units", now);
+        let rep = sweep(
+            &root,
+            None,
+            now,
+            idle_only(7 * DAY + DAY / 2, TARGET_MIN_IDLE),
+            false,
+        );
+        assert_eq!(rep.idle_units.len(), 1, "{rep:?}");
+        assert_eq!(rep.idle_units[0].units, 3);
+        assert!(rep.pruned.is_empty() && rep.budget.is_none());
+        for k in &keys[..3] {
+            assert_eq!(present(&debug, k), [false; 4], "{k}");
+        }
+        for k in &keys[3..] {
+            assert_eq!(present(&debug, k), [true; 4], "{k}");
+        }
+        assert_eq!(rep.sizes.len(), 1);
+        assert!(rep.sizes[0].after < rep.sizes[0].before);
+    }
+
+    #[test]
+    fn the_unit_idle_age_never_goes_below_the_min_idle_floor_and_zero_is_off() {
+        let now = SystemTime::now();
+        let root = scratch("idle-floor");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let key = unit(&debug, "myapp", 1, now - DAY);
+        let rep = sweep(
+            &root,
+            None,
+            now,
+            idle_only(Duration::from_secs(3600), 2 * DAY),
+            false,
+        );
+        assert!(rep.idle_units.is_empty(), "{rep:?}");
+        assert_eq!(present(&debug, &key), [true; 4]);
+        let (root, debug, keys) = five_units("idle-off", now);
+        let rep = sweep(
+            &root,
+            None,
+            now,
+            idle_only(Duration::ZERO, TARGET_MIN_IDLE),
+            false,
+        );
+        assert!(rep.idle_units.is_empty(), "{rep:?}");
+        assert!(keys.iter().all(|k| present(&debug, k) == [true; 4]));
+    }
+
+    /// Two targets `a` and `b` whose units interleave in age: a 9 and 5 days, b 8 and 4 days.
+    fn two_targets(tag: &str, now: SystemTime) -> (PathBuf, [PathBuf; 2], [String; 4]) {
+        let root = scratch(tag);
+        let a = target(&root, "a", now - DAY, now - DAY).join("debug");
+        let b = target(&root, "b", now - DAY, now - DAY).join("debug");
+        let keys = [
+            unit(&a, "alib", 1, now - 9 * DAY),
+            unit(&a, "alib", 2, now - 5 * DAY),
+            unit(&b, "blib", 3, now - 8 * DAY),
+            unit(&b, "blib", 4, now - 4 * DAY),
+        ];
+        (root, [a, b], keys)
+    }
+
+    #[test]
+    fn over_the_budget_units_go_least_recently_used_across_the_targets() {
+        let now = SystemTime::now();
+        let (root, [a, b], [a9, a5, b8, b4]) = two_targets("budget-lru", now);
+        let total = measure(&[root.join("a"), root.join("b")], &mut HashSet::new());
+        // Two units must go: the oldest of each target, not both of the older target. The budget is
+        // set from the measured unit size, not a byte count that holds on one filesystem only.
+        let u = unit_size(&a, &a9);
+        let limit = total - u - u / 2;
+        let rep = sweep(&root, None, now, budget_only(limit), false);
+        let budget = rep.budget.as_ref().expect("over budget");
+        assert!(!budget.still_over, "{budget:?}");
+        assert_eq!(budget.per_target.len(), 2, "{budget:?}");
+        assert!(budget.per_target.iter().all(|(_, n, _)| *n == 1));
+        assert_eq!(present(&a, &a9), [false; 4]);
+        assert_eq!(present(&b, &b8), [false; 4]);
+        assert_eq!(present(&a, &a5), [true; 4]);
+        assert_eq!(present(&b, &b4), [true; 4]);
+        let after: u64 = rep.sizes.iter().map(|s| s.after).sum();
+        assert!(after <= limit, "{rep:?}");
+    }
+
+    #[test]
+    fn under_the_budget_or_with_it_off_nothing_goes() {
+        let now = SystemTime::now();
+        let (root, [a, b], keys) = two_targets("budget-under", now);
+        let rep = sweep(&root, None, now, budget_only(1 << 30), false);
+        assert!(rep.budget.is_none(), "{rep:?}");
+        let rep = sweep(&root, None, now, budget_only(0), false);
+        assert!(rep.budget.is_none(), "{rep:?}");
+        assert_eq!(present(&a, &keys[0]), [true; 4]);
+        assert_eq!(present(&b, &keys[2]), [true; 4]);
+    }
+
+    #[test]
+    fn the_budget_never_takes_a_unit_used_within_the_min_idle_window() {
+        let now = SystemTime::now();
+        let root = scratch("budget-recent");
+        let a = target(&root, "a", now - DAY, now - DAY).join("debug");
+        let keys: Vec<String> = (0..3u32).map(|i| unit(&a, "alib", i, now - DAY)).collect();
+        let rep = sweep(&root, None, now, budget_only(1024), false);
+        let budget = rep.budget.as_ref().expect("over budget");
+        assert!(
+            budget.still_over && budget.per_target.is_empty(),
+            "{budget:?}"
+        );
+        assert!(keys.iter().all(|k| present(&a, k) == [true; 4]));
+    }
+
+    #[test]
+    fn a_busy_target_counts_toward_the_budget_but_is_never_pruned() {
+        let now = SystemTime::now();
+        let (root, [a, b], [a9, a5, b8, b4]) = two_targets("budget-busy", now);
+        let total = measure(&[root.join("a"), root.join("b")], &mut HashSet::new());
+        let held = File::open(b.join(".cargo-lock")).unwrap();
+        held.lock().unwrap();
+        let u = unit_size(&a, &a9);
+        let rep = sweep(&root, None, now, budget_only(total - u - u / 2), false);
+        assert_eq!(rep.busy.len(), 1, "{rep:?}");
+        // b's bytes count, so both of a's units go, and b's stay.
+        assert_eq!(present(&a, &a9), [false; 4]);
+        assert_eq!(present(&a, &a5), [false; 4]);
+        assert_eq!(present(&b, &b8), [true; 4]);
+        assert_eq!(present(&b, &b4), [true; 4]);
+        drop(held);
+    }
+
+    #[test]
+    fn a_dry_run_plans_the_idle_units_and_the_budget_and_deletes_nothing() {
+        let now = SystemTime::now();
+        let (root, [a, b], keys) = two_targets("budget-dry", now);
+        let total = measure(&[root.join("a"), root.join("b")], &mut HashSet::new());
+        let ages = SweepAges {
+            max_bytes: 0,
+            unit_idle: 7 * DAY,
+            total_bytes: total - 250 * 1024,
+            ..SweepAges::default()
+        };
+        let rep = sweep(&root, None, now, ages, true);
+        // a's 9-day and b's 8-day units go to the idle age; the budget then takes a's 5-day unit.
+        assert_eq!(
+            rep.idle_units.iter().map(|u| u.units).sum::<usize>(),
+            2,
+            "{rep:?}"
+        );
+        let budget = rep.budget.as_ref().expect("over budget");
+        assert_eq!(budget.per_target.len(), 1, "{budget:?}");
+        assert!(budget.per_target[0].0.ends_with("a"));
+        assert!(rep.freed() >= 3 * 100 * 1024);
+        let after: u64 = rep.sizes.iter().map(|s| s.after).sum();
+        assert_eq!(after, total - rep.freed(), "{rep:?}");
+        assert_eq!(present(&a, &keys[0]), [true; 4]);
+        assert_eq!(present(&b, &keys[2]), [true; 4]);
+    }
+
     #[test]
     fn parses_the_idle_window_and_reads_the_knobs() {
         assert_eq!(parse_idle("48h").unwrap(), 2 * DAY);
@@ -1225,6 +1970,24 @@ mod tests {
         .unwrap();
         assert_eq!(a.max_bytes, 10 << 30);
         assert_eq!(a.min_idle, Duration::from_secs(12 * 3600));
+        assert_eq!(a.unit_idle, UNIT_IDLE_MAX_AGE);
+        assert_eq!(a.total_bytes, TOTAL_MAX_BYTES);
         assert!(SweepAges::from_lookup(&|_| Some("x".into())).is_err());
+        // T13733: the unit idle age and the total budget, and 0 for off.
+        let b = SweepAges::from_lookup(&|k| match k {
+            UNIT_IDLE_ENV => Some("3d".into()),
+            TOTAL_MAX_ENV => Some("100G".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!((b.unit_idle, b.total_bytes), (3 * DAY, 100 << 30));
+        let off = SweepAges::from_lookup(&|k| match k {
+            UNIT_IDLE_ENV | TOTAL_MAX_ENV => Some("0".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!((off.unit_idle, off.total_bytes), (Duration::ZERO, 0));
+        assert_eq!(SweepAges::default().unit_idle, 7 * DAY);
+        assert_eq!(SweepAges::default().total_bytes, 80 << 30);
     }
 }
