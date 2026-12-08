@@ -721,6 +721,26 @@ fn newest_use(paths: &[PathBuf]) -> Option<SystemTime> {
 /// `deps` list.
 type Graph = (HashMap<u64, String>, HashMap<String, Vec<(String, u64)>>);
 
+/// Most bytes read from one fingerprint file; cargo's are a few KiB.
+const FINGERPRINT_MAX_BYTES: u64 = 1 << 20;
+
+/// The text of a fingerprint file, read only when the dir entry itself is a regular file (never
+/// through a symlink, never a FIFO or device, which could block forever while the sweep holds the
+/// targets' cargo locks) and only up to [`FINGERPRINT_MAX_BYTES`]. `None` for anything else.
+fn read_small(e: &std::fs::DirEntry) -> Option<String> {
+    use std::io::Read;
+    if !e.file_type().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    File::open(e.path())
+        .ok()?
+        .take(FINGERPRINT_MAX_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    String::from_utf8(buf).ok()
+}
+
 fn fingerprint_graph(fp_dir: &Path) -> Graph {
     let mut by_fp: HashMap<u64, String> = HashMap::new();
     let mut deps_of: HashMap<String, Vec<(String, u64)>> = HashMap::new();
@@ -735,7 +755,7 @@ fn fingerprint_graph(fp_dir: &Path) -> Graph {
         for f in std::fs::read_dir(e.path()).into_iter().flatten().flatten() {
             let fname = f.file_name().to_string_lossy().into_owned();
             if fname.ends_with(".json") {
-                let Ok(text) = std::fs::read_to_string(f.path()) else {
+                let Some(text) = read_small(&f) else {
                     continue;
                 };
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -751,7 +771,7 @@ fn fingerprint_graph(fp_dir: &Path) -> Graph {
                 });
                 deps_of.entry(key.clone()).or_default().extend(edges);
             } else if !fname.starts_with("dep-") && fname != "invoked.timestamp" {
-                let Ok(text) = std::fs::read_to_string(f.path()) else {
+                let Some(text) = read_small(&f) else {
                     continue;
                 };
                 let hex = text.trim();
@@ -1487,6 +1507,38 @@ mod tests {
             .unwrap();
             stamp(&fp, SystemTime::now() - DAY);
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_or_a_link_to_dev_zero_in_a_fingerprint_dir_does_not_hang_the_sweep() {
+        // T13827: a FIFO named like a fingerprint json would block an open() forever, and a link to
+        // /dev/zero would read without end, both while the sweep holds the targets' cargo locks.
+        let now = SystemTime::now();
+        let root = scratch("cap-fifo");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let odd = unit(&debug, "odd", 1, now - 10 * DAY);
+        let fp = debug.join(".fingerprint").join(&odd);
+        let fifo = fp.join("x.json");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0, "mkfifo");
+        std::os::unix::fs::symlink("/dev/zero", fp.join("lib-zero")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", fp.join("lib-zero.json")).unwrap();
+        // No stamp() here: it opens every file under the dir to set its times, and would block on the FIFO.
+        let stale = unit(&debug, "old", 2, now - 5 * DAY);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = root.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(sweep(&r, None, now, capped(150 * 1024), false));
+        });
+        let rep = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the sweep hung on a FIFO or /dev/zero");
+        // Creating the FIFO and links made `odd` fresh, so the cap takes the other unit.
+        assert_eq!(rep.pruned.len(), 1, "{rep:?}");
+        assert_eq!(present(&debug, &stale), [false; 4], "the stale unit stayed");
+        assert!(fifo.exists(), "the fresh unit with the FIFO went");
     }
 
     #[test]
