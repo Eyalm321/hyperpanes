@@ -491,7 +491,7 @@ fn sweep_with(
         }
         let mut units =
             if ages.unit_idle > Duration::ZERO || ages.max_bytes > 0 || ages.total_bytes > 0 {
-                let mut u = collect_units(&profiles);
+                let mut u = collect_units(&profiles, now);
                 u.sort_by_key(|u| u.last_use);
                 u
             } else {
@@ -713,16 +713,20 @@ fn newest_use(paths: &[PathBuf]) -> Option<SystemTime> {
     best
 }
 
-/// Cargo's dependency graph of a profile, from its `.fingerprint` dir: per unit key, the
-/// fingerprints of the units it was built against (`deps` of its `<kind>-<name>.json`), and per
-/// fingerprint the unit key that holds it (its `<kind>-<name>` file: 16 hex digits, the u64's bytes
-/// in little-endian order).
-fn fingerprint_graph(fp_dir: &Path) -> (HashMap<u64, String>, HashMap<String, Vec<u64>>) {
+/// Cargo's dependency graph of a profile, from its `.fingerprint` dir, keyed by unit hash: per
+/// unit, the (crate name, fingerprint) of each unit it was built against (`deps` of its
+/// `<kind>-<name>.json`; an unreadable fingerprint is 0, which no unit holds), and per fingerprint
+/// the unit that holds it (its `<kind>-<name>` file: 16 hex digits, the u64's bytes in
+/// little-endian order). A unit is in the second map only when one of its jsons parsed with a
+/// `deps` list.
+type Graph = (HashMap<u64, String>, HashMap<String, Vec<(String, u64)>>);
+
+fn fingerprint_graph(fp_dir: &Path) -> Graph {
     let mut by_fp: HashMap<u64, String> = HashMap::new();
-    let mut deps_of: HashMap<String, Vec<u64>> = HashMap::new();
+    let mut deps_of: HashMap<String, Vec<(String, u64)>> = HashMap::new();
     for e in std::fs::read_dir(fp_dir).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(key) = unit_key(&name, false) else {
+        let Some(key) = split_key(&name).map(|(_, h)| h.to_owned()) else {
             continue;
         };
         if !is_dir(&e.path()) {
@@ -737,13 +741,15 @@ fn fingerprint_graph(fp_dir: &Path) -> (HashMap<u64, String>, HashMap<String, Ve
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
                     continue;
                 };
-                let deps = v
-                    .get("deps")
-                    .and_then(|d| d.as_array())
-                    .into_iter()
-                    .flatten();
-                let fps = deps.filter_map(|d| d.as_array()?.get(3)?.as_u64());
-                deps_of.entry(key.clone()).or_default().extend(fps);
+                let Some(deps) = v.get("deps").and_then(|d| d.as_array()) else {
+                    continue;
+                };
+                let edges = deps.iter().filter_map(|d| {
+                    let d = d.as_array()?;
+                    let name = d.get(1)?.as_str()?.replace('-', "_");
+                    Some((name, d.get(3).and_then(|f| f.as_u64()).unwrap_or(0)))
+                });
+                deps_of.entry(key.clone()).or_default().extend(edges);
             } else if !fname.starts_with("dep-") && fname != "invoked.timestamp" {
                 let Ok(text) = std::fs::read_to_string(f.path()) else {
                     continue;
@@ -763,8 +769,29 @@ fn fingerprint_graph(fp_dir: &Path) -> (HashMap<u64, String>, HashMap<String, Ve
 /// A unit is in use as long as anything built against it is: its last use becomes the latest of
 /// its own build and every dependent's last use, through cargo's dependency graph. A dependency
 /// cargo compiled once weeks ago and links into every build since then never reads as unused.
-fn propagate_use(fp_dir: &Path, last: &mut HashMap<String, SystemTime>) {
+///
+/// Where the graph does not resolve it fails toward keeping: a unit with no fingerprint json that
+/// parses (or no fingerprint dir) counts as used `now`, and a dependency whose fingerprint no unit
+/// holds passes its dependent's last use to every unit of that crate name. `last` and `names` are
+/// keyed by unit hash; `names` holds the names each unit's files carry.
+fn propagate_use(
+    fp_dir: &Path,
+    last: &mut HashMap<String, SystemTime>,
+    names: &HashMap<String, HashSet<String>>,
+    now: SystemTime,
+) {
     let (by_fp, deps_of) = fingerprint_graph(fp_dir);
+    for (k, t) in last.iter_mut() {
+        if !deps_of.contains_key(k) {
+            *t = now;
+        }
+    }
+    let mut by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (h, ns) in names {
+        for n in ns {
+            by_name.entry(n.as_str()).or_default().push(h.as_str());
+        }
+    }
     // Max-propagation over a DAG settles within its depth; the bound only guards a malformed graph.
     for _ in 0..=deps_of.len() {
         let mut changed = false;
@@ -772,11 +799,17 @@ fn propagate_use(fp_dir: &Path, last: &mut HashMap<String, SystemTime>) {
             let Some(&t) = last.get(k) else {
                 continue;
             };
-            for fp in deps {
-                if let Some(slot) = by_fp.get(fp).and_then(|d| last.get_mut(d)) {
-                    if *slot < t {
-                        *slot = t;
-                        changed = true;
+            for (name, fp) in deps {
+                let held: Vec<&str> = match by_fp.get(fp) {
+                    Some(d) => vec![d.as_str()],
+                    None => by_name.get(name.as_str()).cloned().unwrap_or_default(),
+                };
+                for d in held {
+                    if let Some(slot) = last.get_mut(d) {
+                        if *slot < t {
+                            *slot = t;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -794,10 +827,14 @@ struct Unit {
 }
 
 /// Every unit of a target (see the module docs), across its profile dirs.
-fn collect_units(profiles: &[PathBuf]) -> Vec<Unit> {
+fn collect_units(profiles: &[PathBuf], now: SystemTime) -> Vec<Unit> {
     let mut out = Vec::new();
     for profile in profiles {
+        // Grouped by cargo's per-build hash, not name-hash: a test or bin target's files carry the
+        // target's name (`deps/headless-<h>`) but its fingerprint dir the package's
+        // (`.fingerprint/hyperpanes-core-<h>`); the hash ties them into one unit.
         let mut units: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut names: HashMap<String, HashSet<String>> = HashMap::new();
         for (sub, is_deps) in [("deps", true), ("build", false), (".fingerprint", false)] {
             let dir = profile.join(sub);
             if !is_dir(&dir) {
@@ -812,8 +849,9 @@ fn collect_units(profiles: &[PathBuf]) -> Vec<Unit> {
                 } else {
                     None
                 };
-                if let Some(k) = key {
-                    units.entry(k).or_default().push(e.path());
+                if let Some((n, h)) = key.as_deref().and_then(|k| k.rsplit_once('-')) {
+                    units.entry(h.to_owned()).or_default().push(e.path());
+                    names.entry(h.to_owned()).or_default().insert(n.to_owned());
                 }
             }
         }
@@ -821,7 +859,7 @@ fn collect_units(profiles: &[PathBuf]) -> Vec<Unit> {
             .iter()
             .filter_map(|(k, paths)| Some((k.clone(), newest_use(paths)?)))
             .collect();
-        propagate_use(&profile.join(".fingerprint"), &mut last);
+        propagate_use(&profile.join(".fingerprint"), &mut last, &names, now);
         for (k, paths) in units {
             let Some(&last_use) = last.get(&k) else {
                 continue;
@@ -1235,7 +1273,9 @@ mod tests {
 
     /// One unit `<name>-<hash>` in `debug`: a lib (100 KiB), its .d, a build dir, a fingerprint dir.
     fn unit(debug: &Path, name: &str, n: u32, used: SystemTime) -> String {
-        let key = format!("{name}-{n:0>KEY_LEN$x}");
+        // The hash is per build in cargo; derive it from the name too, so two names never share one.
+        let h = (name.bytes().map(u64::from).sum::<u64>() << 32) | u64::from(n);
+        let key = format!("{name}-{h:0>KEY_LEN$x}");
         let paths = [
             debug.join("deps").join(format!("lib{key}.rlib")),
             debug.join("deps").join(format!("{key}.d")),
@@ -1246,6 +1286,15 @@ mod tests {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, vec![1u8; if i == 0 { 100 * 1024 } else { 16 }]).unwrap();
         }
+        // Cargo's record of what the unit was built against: none here.
+        std::fs::write(
+            debug
+                .join(".fingerprint")
+                .join(&key)
+                .join(format!("lib-{name}.json")),
+            r#"{"rustc":1,"deps":[]}"#,
+        )
+        .unwrap();
         for p in [
             debug.join("deps").join(format!("lib{key}.rlib")),
             debug.join("deps").join(format!("{key}.d")),
@@ -1389,6 +1438,85 @@ mod tests {
             "the linked dependency went"
         );
         assert_eq!(present(&debug, &app), [true; 4], "the recent unit went");
+    }
+
+    /// A 10-day-old unit `odd` whose graph does not resolve as `spoil` leaves it, beside an
+    /// ordinary 5-day-old unit; the cap must take the ordinary one and keep `odd`.
+    fn unresolved_is_kept(spoil: impl Fn(&Path, &str, &Path)) {
+        let now = SystemTime::now();
+        let root = scratch("cap-unresolved");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let odd = unit(&debug, "odd", 1, now - 10 * DAY);
+        spoil(&debug, &odd, &debug.join(".fingerprint").join(&odd));
+        stamp(&debug.join(".fingerprint").join(&odd), now - 10 * DAY);
+        let stale = unit(&debug, "old", 2, now - 5 * DAY);
+        let rep = sweep(&root, None, now, capped(150 * 1024), false);
+        assert_eq!(rep.pruned.len(), 1, "{rep:?}");
+        assert_eq!(
+            present(&debug, &stale),
+            [false; 4],
+            "the ordinary stale unit stayed"
+        );
+        assert_eq!(present(&debug, &odd), [true; 4], "the unresolved unit went");
+    }
+
+    #[test]
+    fn a_unit_without_a_fingerprint_json_counts_as_used() {
+        unresolved_is_kept(|_, _, fp| std::fs::remove_file(fp.join("lib-odd.json")).unwrap());
+    }
+
+    #[test]
+    fn a_unit_with_a_garbled_fingerprint_json_counts_as_used() {
+        unresolved_is_kept(|_, _, fp| {
+            std::fs::write(fp.join("lib-odd.json"), "{\"deps\": [[1,").unwrap()
+        });
+    }
+
+    #[test]
+    fn a_dependency_edge_no_unit_holds_keeps_every_unit_of_that_crate() {
+        // A recent unit was built against `odd` at a fingerprint no unit file holds (the 1 in 434):
+        // every `odd` unit takes the dependent's last use.
+        unresolved_is_kept(|debug, _, _| {
+            let app = unit(debug, "app", 3, SystemTime::now() - DAY);
+            let fp = debug.join(".fingerprint").join(&app);
+            std::fs::write(
+                fp.join("lib-app.json"),
+                r#"{"rustc":1,"deps":[[7,"odd",false,12345]]}"#,
+            )
+            .unwrap();
+            stamp(&fp, SystemTime::now() - DAY);
+        });
+    }
+
+    #[test]
+    fn a_test_binary_and_its_package_fingerprint_are_one_unit() {
+        // `deps/headless-<h>` carries the test target's name, `.fingerprint/hyperpanes-core-<h>` the
+        // package's; the shared hash makes them one unit, built when the fingerprint says.
+        let now = SystemTime::now();
+        let root = scratch("cap-testbin");
+        let t = target(&root, "app", now - DAY, now - DAY);
+        let debug = t.join("debug");
+        let h = "00000000000000aa";
+        let bin = debug.join("deps").join(format!("headless-{h}"));
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, vec![1u8; 100 * 1024]).unwrap();
+        stamp(&bin, now - 10 * DAY);
+        let fp = debug
+            .join(".fingerprint")
+            .join(format!("hyperpanes-core-{h}"));
+        std::fs::create_dir_all(&fp).unwrap();
+        std::fs::write(
+            fp.join("test-integration-test-headless.json"),
+            r#"{"deps":[]}"#,
+        )
+        .unwrap();
+        stamp(&fp, now - DAY / 2);
+        let stale = unit(&debug, "old", 2, now - 5 * DAY);
+        let rep = sweep(&root, None, now, capped(150 * 1024), false);
+        assert_eq!(rep.pruned.len(), 1, "{rep:?}");
+        assert!(bin.exists(), "the test binary built half a day ago went");
+        assert_eq!(present(&debug, &stale), [false; 4], "the stale unit stayed");
     }
 
     #[test]
