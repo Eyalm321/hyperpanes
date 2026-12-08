@@ -288,13 +288,22 @@ units by age and by size:
 - `HYPERPANES_SHARED_TARGET_MIN_IDLE`: how long a unit must be unused before the cap or the budget
   may remove it, as `48h`, `2d`, `90m`, `30s` or plain seconds. Default **2d**.
 
-A unit's last use is when cargo last built it: the newest mtime of its files, which cargo rewrites
-when it recompiles the unit (its `.fingerprint` dep-info and `invoked.timestamp`, its `deps`
-outputs). Not the atime: one bulk read of a whole target (a `grep -r`, a backup) gives every file
-the same fresh atime and kept every unit "used". On 2026-12-06 00:08 every file of the core, app and
-a third shared target was read at once (reader not found, T13733). The cost: a dependency that no build
-has recompiled for longer than the idle window counts as unused even when builds still link it, and
-is rebuilt once after a prune. Sizes are on-disk usage with a hardlinked file counted once, and symlinks are never followed.
+A unit's last use is the latest of when cargo last built it (the newest mtime of its files,
+which cargo rewrites when it recompiles the unit: its `.fingerprint` dep-info and
+`invoked.timestamp`, its `deps` outputs) and the last use of every unit built against it.
+Cargo's own record gives that graph: each `.fingerprint/<pkg>-<hash>/<kind>-<name>.json` lists the
+fingerprints its unit was built against, and each unit's `<kind>-<name>` file holds its own. So a
+dependency compiled once weeks ago and linked into every build since stays in use. A unit is the
+set of files with one cargo hash (`deps/headless-<h>` and `.fingerprint/hyperpanes-core-<h>` are one
+test-binary unit). Where the graph does not resolve, the sweep keeps: a unit with no parseable
+fingerprint json counts as used now, and a dependency fingerprint no unit holds passes its
+dependent's last use to every unit of that crate name.
+
+Not the atime: one bulk read of a whole target (a `grep -r`, a backup) gives every file the same
+fresh atime and kept every unit "used". On 2026-12-06 00:08:47-00:08:50 EST every file of the core,
+app and a third shared target was read at once (reader not found, likely a recursive grep, T13733).
+Plain mtime alone would count nearly every dependency as unused and force a full rebuild of each
+target every week. Sizes are on-disk usage with a hardlinked file counted once, and symlinks are never followed.
 A pruned target logs one line, e.g. `app: pruned 45.6 GiB in 812 units unused >2d (111.4 GiB > cap
 40.0 GiB), now 65.8 GiB`; the unit idle age and the budget log one line per target each, and then
 every target's size before and after. An invalid value logs a warning and uses the defaults.
