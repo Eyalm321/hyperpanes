@@ -207,7 +207,8 @@ jobs:
   # made only to this copy. So a change touching the bundled personas must leave them matching
   # the skills repo. Path-filtered on purpose: gating EVERY PR on another repo's state would turn
   # unrelated PRs red the moment someone edited the skills repo alone. That direction is
-  # covered by the daily persona-sync workflow instead.
+  # covered by the daily persona-sync workflow instead. Both compare against the skills repo's
+  # `hyperpanes-public` branch (see persona-sync.yml for why it is not `main`).
   persona-sync:
     name: persona-sync
     needs: changes
@@ -217,7 +218,7 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Bundled personas match the skills repo
-        run: bash scripts/check-persona-sync.sh
+        run: bash scripts/check-persona-sync.sh hyperpanes-public
 
   # Public-hygiene gate: this repo is public, so a change must not ADD home paths, private-range
   # IPs (RFC 1918, 100.64/10), private project names (.github/public-guard/denylist.txt plus
