@@ -53,8 +53,9 @@ done
 
 cat >&2 <<EOF
 
-Bundled goal-orchestrator personas have drifted from $REPO.
-Make the same edit in both places, then re-run. To copy the bundle over the skills repo:
+Bundled goal-orchestrator personas have drifted from $REPO@$REF.
+Make the same edit in both places (on that ref in the skills repo), then re-run. To copy the
+bundle over the skills repo:
 
   cp resources/claude/goal-orchestrator/{SKILL,SPEC,IMPL}.md \\
      ~/dev/agent-orchestration-skills/skills/goal-orchestrator/
