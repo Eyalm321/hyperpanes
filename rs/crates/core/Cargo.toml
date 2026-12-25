@@ -22,7 +22,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "
 # ai: Ollama HTTP client (rustls to avoid an OpenSSL build dep on Windows)
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 # persistence-cli: userData dir + ids
-directories = "5"
+directories = "6"
 uuid = { version = "1", features = ["v4"] }
 # --- Wave 2: control server (HTTP + WS) ---
 axum = { version = "0.8", features = ["ws"] }
