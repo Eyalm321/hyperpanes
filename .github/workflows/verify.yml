@@ -44,7 +44,7 @@ permissions:
   contents: read
 
 jobs:
-  # Where the macOS legs run (self-hosted minis, or macos-latest): see mac-route.yml.
+  # Where the macOS legs run (self-hosted mini, or macos-latest): see mac-route.yml.
   route:
     uses: ./.github/workflows/mac-route.yml
     secrets:
@@ -60,7 +60,7 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         ws: [rs, rs/crates/terminal-widget]
     # The matrix value stays `macos-latest` so check names never change; the actual runner
-    # comes from the route job (rs prefers mac-mini-16, terminal-widget mac-mini-8).
+    # comes from the route job (rs prefers mac-mini-16, terminal-widget is always hosted).
     runs-on: ${{ matrix.os != 'macos-latest' && matrix.os || fromJSON(matrix.ws == 'rs' && needs.route.outputs.rs || needs.route.outputs.tw) }}
     timeout-minutes: 45
     defaults:
@@ -158,6 +158,10 @@ jobs:
             personas:
               - 'resources/claude/goal-orchestrator/**'
               - 'scripts/check-persona-sync.sh'
+      # Every macOS job above depends on this routing, and a wrong label is silent: the job
+      # just runs on, or waits for, the wrong machine.
+      - name: macOS routing self-test
+        run: bash scripts/ci/mac-route-test.sh
 
   # The GUI/GPU crate (rs/crates/app) is tag-time-only by default. Build-verify it whenever a
   # PR touches any Rust crate (see `changes`), carries the `area:app` label, or runs inside the

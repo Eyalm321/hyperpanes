@@ -11,9 +11,9 @@ name: ios-build
 # UNSIGNED (no Apple team on CI): the zipped Runner.app installs via Xcode or a re-signing
 # sideloader (AltStore/Sideloadly). A signed IPA needs local Xcode.
 #
-# Where it runs: mac-route.yml's `ios` output. That is a self-hosted mini labelled `xcode`
-# when one is online and the code is trusted (same guards as every macOS job: fork PRs and
-# untrusted events always get macos-latest), else macos-latest. See docs/mac-runners.md.
+# Where it runs: mac-route.yml's `ios` output, which is always macos-latest. The steps marked
+# self-hosted below are skipped there; they stay so the build still works on an own Mac if
+# the route ever sends it to one. See docs/mac-runners.md.
 
 on:
   workflow_call:
@@ -60,8 +60,8 @@ jobs:
     # checkout does not persist it. Release calls need write to attach the zip.
     permissions:
       contents: write
-    # One build per ref: a new push cancels the running build instead of queueing behind
-    # it on the single Xcode mini. A release upload is never cancelled.
+    # One build per ref: a new push cancels the running build instead of building both.
+    # A release upload is never cancelled.
     concurrency:
       group: ios-build-${{ github.ref }}
       cancel-in-progress: ${{ !inputs.upload }}

@@ -292,8 +292,8 @@ jobs:
 
   # iOS — UNSIGNED (no Apple team on CI). The build lives in ios-build.yml, which also
   # runs by hand (workflow_dispatch) and on iOS-relevant PRs, so a release runs the exact
-  # steps those runs prove. It routes itself (mac-route.yml `ios`): the Xcode mini when
-  # one is online, else macos-latest. Same zip name, attached with --clobber.
+  # steps those runs prove. It routes itself (mac-route.yml `ios`): always macos-latest.
+  # Same zip name, attached with --clobber.
   build-ios:
     needs: [version, release, test-mobile]
     uses: ./.github/workflows/ios-build.yml
